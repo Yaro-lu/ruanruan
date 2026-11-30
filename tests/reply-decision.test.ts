@@ -48,23 +48,45 @@ test('API decision uses exact Luna model with reasoning off and no reply thread,
 });
 
 test('compact group input keeps speakers, mentions and quotes without private journal content', () => {
+  const now = Date.parse('2026-11-25T09:00:00+08:00');
   const room: any = {focus: {actorId: 'alice', actorName: '小甲', participation: 'ambient'}, messages: [
-    {speakerId: 'rr', speaker: '阮阮', text: '晚饭吃面'},
-    {speakerId: 'alice', speaker: '小甲', text: '你加什么料', mentions: ['rr'],
+    {speakerId: 'rr', speaker: '阮阮', text: '晚饭吃面', at: now - 30 * 60_000},
+    {speakerId: 'alice', speaker: '小甲', text: '你加什么料', mentions: ['rr'], at: now - 500,
       replyTo: {actorId: 'rr', actorName: '阮阮', text: '晚饭吃面'}},
     {speakerId: 'bob', speaker: '小乙', text: '我也吃面', media: {kind: 'image', localPath: 'PRIVATE_PATH'}},
   ]};
   const input = replyDecisionInput({...options, prompt: '你加什么料', roomContext: room,
     conversation: {accountId: 'test', peerId: 'room', roomId: 'test@chatroom'}},
-    [{profile: 'companion', text: 'PRIVATE_JOURNAL', direction: 'in'} as any]);
+    [{profile: 'companion', text: 'PRIVATE_JOURNAL', direction: 'in'} as any], now);
   const serialized = JSON.stringify(input);
   assert.equal(input.scene, 'group'); assert.equal(input.participation, 'ambient');
+  assert.deepEqual(input.recent.map(row => (row as {minutesAgo?: number}).minutesAgo), [30, 0, undefined]);
   for (const text of ['alice', 'bob', 'rr', 'replyTo', '晚饭吃面', 'image']) assert.ok(serialized.includes(text), text);
   assert.doesNotMatch(serialized, /PRIVATE_JOURNAL|PRIVATE_PATH/);
   const long = replyDecisionInput({...options, prompt: '长'.repeat(10000), roomContext: {...room,
     messages: Array.from({length: 80}, (_, i) => ({speakerId: String(i), speaker: '群友', text: '长'.repeat(10000)}))}}, []);
   assert.ok(JSON.stringify(long).length < 5200);
   assert.ok(long.recent.length <= 12);
+});
+
+test('Codex decisions isolate the conversation and do not use the API', async () => {
+  const target = {provider: 'codex', model: 'gpt-6-luna', reasoningEffort: 'low', serviceTier: 'default'} as const;
+  const api = (async () => assert.fail('Codex decision called the API')) as typeof fetch;
+  const report = await runReplyDecision({...options, replyDecisionTarget: target}, [], root,
+    api as Parameters<typeof runReplyDecision>[3], async call => {
+      assert.equal(call.model, target.model);
+      assert.equal(call.reasoningEffort, 'low');
+      assert.equal(call.ephemeral, true);
+      assert.equal(call.threadId, undefined);
+      assert.equal(call.llmProvider, undefined);
+      assert.equal(call.threadConfig?.['features.shell_tool'], false);
+      assert.doesNotMatch(JSON.stringify(call), /FULL_PERSONA_NOT_FOR_GATE|LONG_MEMORY_NOT_FOR_GATE|real-reply-thread/);
+      return {replyText: '{"should_reply":false,"reason":"closing"}', commands: [], fileChanges: [], inputTokens: 90};
+    });
+  assert.equal(report.provider, 'codex');
+  assert.equal(report.status, 'decided');
+  assert.equal(report.shouldReply, false);
+  assert.equal(report.inputTokens, 90);
 });
 
 test('invalid, incomplete, or HTTP errors stop after one API request and never become quiet approval', async () => {

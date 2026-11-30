@@ -7,10 +7,13 @@ import { DATA_DIR } from './constants.js';
 import { join } from 'node:path';
 import { createLifeWeatherPoller } from './life-weather.js';
 import {readSleepStatus} from './sleep-policy.js';
+import {createLifeNewsPoller} from './life-environment.js';
+import {lifeRuntime} from './life-runtime.js';
 
 const controller = new AbortController();
 const scheduler = createLifeScheduler();
 const weather = createLifeWeatherPoller(join(DATA_DIR, 'character-life'));
+const news = createLifeNewsPoller(join(DATA_DIR,'character-life'));
 process.once('SIGINT', () => controller.abort());
 process.once('SIGTERM', () => controller.abort());
 console.log(`${beijingTime()} independent character heartbeat started (Asia/Shanghai)`);
@@ -19,6 +22,10 @@ let nextHeartbeat = 0;
 while (!controller.signal.aborted) {
   try { await weather.refresh(controller.signal); }
   catch (error) { logger.warn('Character weather cache update failed', { error: String(error) }); }
+  if(lifeRuntime().experienceVersion===3) {
+    try { await news.refresh(controller.signal); }
+    catch { logger.warn('Character news cache update unavailable'); }
+  }
   if (controller.signal.aborted) break;
   if (Date.now() >= nextHeartbeat) {
     let delay = LIFE_TICK_MS;

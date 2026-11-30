@@ -14,6 +14,11 @@ def item(text,y=350,x=640,score=.99):
     return {'text':text,'score':score,'box':[[x-45,y-10],[x+45,y-10],[x+45,y+10],[x-45,y+10]]}
 
 class LoginTests(unittest.TestCase):
+    def test_enter_wechat_still_requires_the_bound_account_and_no_security_notice(self):
+        self.assertEqual(login.classify([item('阮阮'),item('进入微信',465)],G,'阮阮')['stage'],'login')
+        self.assertEqual(login.classify([item('别人'),item('进入微信',465)],G,'阮阮')['stage'],'unknown')
+        self.assertEqual(login.classify([item('阮阮'),item('进入微信',465),item('安全验证',400)],G,'阮阮')['stage'],'security')
+
     def test_only_bound_remembered_account_default_login_is_clicked(self):
         rows=[item('阮阮'),item('Log In',465)]
         self.assertEqual(login.classify(rows,G,'阮阮'),{'stage':'login','point':(640.,465.)})

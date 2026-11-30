@@ -119,6 +119,34 @@ test('restarting or reattaching the scheduler collects one existing worker witho
   assert.equal(f.life.snapshot(evening + 27 * 60000).recent.length, 1);
 });
 
+test('V2 puts an ambient detail in the ordinary job and local polls launch no extra worker', () => {
+  const f = fixture();
+  mkdirSync(join(f.directory, 'providers'));
+  writeFileSync(join(f.directory, 'providers', 'heartbeat.json'), JSON.stringify({ experienceVersion: 2 }));
+  const at = Date.parse('2026-11-02T10:00:00+08:00');
+  f.setTime(at);
+  const id = f.scheduler().poll().activeJobId!;
+  const job = f.records.get(id)!;
+  assert.ok(job.life!.ambientCue);
+  assert.equal(JSON.parse(job.options!.prompt).surroundings, job.life!.ambientCue!.text);
+  assert.equal(f.scheduler().poll().activeJobId, id);
+  f.advance(1000);
+  f.complete(id, { replyText: JSON.stringify({ nextInMinutes: 60,
+    choices: job.life!.choices!.map(c => ({ id: c.id, score: c.id === 'continue' ? 100 : 0 })) }),
+    commands: [], fileChanges: [] });
+  assert.equal(f.scheduler().poll().committed, true);
+  for (const minutes of [15, 30, 45, 60]) {
+    f.setTime(at + minutes * 60_000);
+    assert.equal(f.scheduler().poll().activeJobId, undefined);
+  }
+  assert.equal(f.launches(), 1);
+  assert.deepEqual(f.life.snapshot(at + 60 * 60_000).recent, []);
+  f.advance(1000);
+  const next = f.scheduler().poll().activeJobId!;
+  assert.equal(JSON.parse(f.records.get(next)!.options!.prompt).surroundings, undefined);
+  assert.equal(f.launches(), 2);
+});
+
 test('a delivered change of activity invalidates an in-flight proposal without cancelling the independent worker', () => {
   const f = fixture(), scheduler = f.scheduler();
   const id = scheduler.poll().activeJobId!;

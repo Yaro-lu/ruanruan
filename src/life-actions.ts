@@ -91,6 +91,58 @@ export function chooseLifeCue(seed: string, place: string, available: string[], 
   return cue ? { id: cue.id, prompt: cue.prompt, source: 'optional_simulation_idea', trigger: idleStreak >= 2 ? 'idle' : 'chance' } : undefined;
 }
 
+// Perceptible details only. A short-lived one is available during part of its
+// window. Looking later cannot bring it back or change which detail was there.
+const surroundings: Record<Place, { text: string; minutes?: number }[]> = {
+  shop: [
+    { text: '隔壁店在试音响，同一段前奏断断续续响了好几遍。', minutes: 25 },
+    { text: '店门外的公告栏上新贴了一张旧书交换的海报。' },
+    { text: '货架上有两瓶汽水换了瓶标，和旁边那排颜色不一样。' },
+    { text: '门口停着一辆送货三轮，车把上挂着个叮当响的小铃。', minutes: 30 },
+    { text: '靠窗那排货架的价签卷起了一个角。' },
+    { text: '两个顾客在货架前小声争论哪一款糖更酸。', minutes: 10 },
+  ],
+  home: [
+    { text: '厨房桌上多了一小袋橘子，袋口还敞着。' },
+    { text: '厨房窗台上晾着一个洗干净的玻璃罐，盖子放在旁边。' },
+    { text: '楼道里有人哼着一小段曲子，隔着门也能听见。', minutes: 15 },
+    { text: '玄关的鞋架旁靠着一卷还没拆封的防滑垫。' },
+    { text: '隔壁正在煎东西，葱油味飘进了厨房。', minutes: 30 },
+    { text: '楼道的公告板上多了一张手写的招领纸条。' },
+  ],
+  outside: [
+    { text: '街边橱窗里摆着一台拆开外壳的老收音机。' },
+    { text: '路边的黑板菜单上，最后一行字擦了又重写。' },
+    { text: '一辆自行车的车筐里露出一对狗耳朵。', minutes: 10 },
+    { text: '路口有摊主在试一串钥匙扣的小灯。', minutes: 35 },
+    { text: '街角围栏上挂了一张找乐队鼓手的小海报。' },
+    { text: '修鞋摊旁晾着几根刚换下来的彩色鞋带。' },
+  ],
+};
+
+export interface AmbientLifeCue { place: Place; slot: number; detailKey: string; text: string }
+export function ambientLifeCue(at: number, place: Place | 'unspecified',
+  handled: Record<string, number> = {}): AmbientLifeCue | undefined {
+  if (place === 'unspecified') return;
+  const windowMinutes = 4 * 60;
+  const localMinute = Math.floor(at / 60_000) + 8 * 60;
+  const slot = Math.floor(localMinute / windowMinutes);
+  if ((handled[place] ?? -Infinity) >= slot) return;
+  const hash = createHash('sha256').update(`ruanruan-ambient:${place}:${slot}`).digest();
+  if (hash.readUInt32BE(0) % 3 !== 0) return;
+  const details = surroundings[place];
+  const detail = details[hash.readUInt32BE(4) % details.length];
+  const duration = detail.minutes ?? windowMinutes;
+  const start = hash.readUInt32BE(8) % (windowMinutes - duration + 1);
+  const minute = localMinute - slot * windowMinutes;
+  if (minute < start || minute >= start + duration) return;
+  // A recurring prop should not be presented as a new discovery the next day.
+  // Skip the repeat without rolling a replacement or storing an unseen fact.
+  const detailKey = createHash('sha256').update(detail.text).digest('hex').slice(0, 16);
+  if (slot - (handled[detailKey] ?? -Infinity) < 7 * 24 * 60 / windowMinutes) return;
+  return { place, slot, detailKey, text: detail.text };
+}
+
 export function availableLifeActions(state: { activity: { place: string; source: string; until: number }; resources?: { energy: number; freeMinutes: number } },
   now: number, routineUntil: number, asleep: boolean, weather?: LifeWeather): string[] {
   if (asleep || !['simulated_routine', 'simulated_commute'].includes(state.activity.source) && state.activity.until > now) return [];

@@ -3,10 +3,9 @@ import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import sharp from 'sharp';
-import { homedir } from 'node:os';
 
 const { values } = parseArgs({ options: { root: { type: 'string' } } });
-const root = values.root ?? process.env.WCB_MEDIA_ROOT ?? join(process.env.WCB_DATA_DIR ?? join(homedir(), '.wechat-codex-desktop', 'app'), 'media-library');
+const root = values.root ?? process.env.WCB_MEDIA_ROOT ?? '/mnt/D-2TB/.codex/阮阮素材';
 const path = join(root, '素材索引.json'), index = JSON.parse(readFileSync(path, 'utf8'));
 const managed = 'ruanruan-local-reactions-and-scenes';
 const assets = (index.media_assets ?? []).filter(row => row.managed_by !== managed);

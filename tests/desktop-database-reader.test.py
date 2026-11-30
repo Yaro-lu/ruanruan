@@ -272,6 +272,23 @@ class ReaderTests(unittest.TestCase):
             row=[None]*18;row[2]=1;row[11]='<msgsource><atuserlist>'+','.join(users)+'</atuserlist></msgsource>';row[12]=text
             self.assertEqual(verifier._matches(action,row),expected)
 
+    def test_native_video_receipt_matches_only_the_attachment_digest(self):
+        verifier=reader_module.DesktopSendVerifier();verifier.username='room@chatroom';verifier.sender='self'
+        verifier.file_md5='a'*32
+        action=types.SimpleNamespace(action_type=2,delivery_kind='video',content='')
+        for kind,text,expected in (
+            ('video','<msg><videomsg md5="'+('A'*32)+'" /></msg>',True),
+            ('video','<videomsg md5="'+('a'*32)+'" />',True),
+            ('video','<msg><videomsg thumbmd5="'+('a'*32)+'" /></msg>',False),
+            ('video','<msg><quote><videomsg md5="'+('a'*32)+'" /></quote></msg>',False),
+            ('video','<msg><videomsg md5="'+('b'*32)+'" /></msg>',False),
+            ('video','<msg><videomsg',False),
+            ('image','<msg><videomsg md5="'+('a'*32)+'" /></msg>',False),
+        ):
+            row=[None]*18;row[2]=43;row[12]=text;action.delivery_kind=kind
+            with self.subTest(kind=kind,text=text):
+                self.assertEqual(verifier._matches(action,row),expected)
+
     def test_prepare_binds_group_mention_to_fresh_address_book(self):
         r=self.member_reader()
         delivery={'peerId':'alice','uiLabel':'群','kind':'text','text':'hi','mention':{'username':'alice','name':'Alice'}}

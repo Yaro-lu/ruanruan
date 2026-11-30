@@ -6,11 +6,33 @@
 
 安装顺序是：**本机检查 → 编译与离线验证 → 禁用状态的配置 → 登录桌面 → 真人扫码及身份核对 → prepare → 启用自动收发**。模板中的主机路径、网卡、地址和资源限制需要适配；私有素材与凭据不在仓库，不是零配置安装包。
 
-## V1.2.0：空库安装与已有实例升级
+## 首次安装向导
+
+向导适用于 x86_64 Linux 上的新实例。先准备 Node.js 22.13 或更新版本、npm、Python 3.11 或更新版本、Git、本机 Docker Engine 与 Compose、systemd 用户会话和 sudo。在普通部署用户下克隆源码，在固定的绝对路径运行。目录名可用中文，项目、用户数据、Node 和 Codex 路径需要避开空格和特殊符号。
+
+```bash
+node scripts/setup-linux.mjs doctor
+node scripts/setup-linux.mjs
+```
+
+安装向导可为本实例安装缺少的 Codex CLI。默认使用已登录的 Codex。选择 DeepSeek 时预填官方地址、`deepseek-flash` 和推理档位，输入自己的 Key 即可。选择 Gemini 时预填 `gemini-3.8-flash`，输入已有 Responses 网关的地址和 Key。自定义后端填写 HTTPS Responses Base URL、模型 ID 和 Key。高级选项可以修改预设。外部 API 负责正文回复，Codex 负责接话判断、事实审稿、修稿和心跳。凭据保存在运行用户的私有目录。
+
+向导先用仅含测试文本和测试工具的临时会话验证模型，再安装服务和提供登录桌面。根据终端提示完成手机扫码、查看已核对的管理员会话并关闭接管网页。重跑同一命令会继续准备并提示启用。管理员绑定用于核对身份，普通私聊和群聊沿用现有微信路由。
+
+启用后发一条普通的微信消息，用以下命令查看服务及出站回执数量。安装向导也可重新测试并切换模型。
+
+```bash
+node scripts/setup-linux.mjs status
+node scripts/setup-linux.mjs model
+```
+
+切换先验证新配置，等待已有任务和发送租约结束，再刷新专用模型运行时。已有实例的迁移、手动排障和升级按下文进行。
+
+## V1.2.1：空库安装与已有实例升级
 
 本仓库只发布建表、迁移和初始化代码，不上传 SQLite/SQLCipher 文件、WAL/SHM、聊天、账号绑定、关系值或向量数据。新安装在自己的私有目录首次使用各模块时自动建库；角色初始生活值来自代码设定，不来自开发实例。详见 [数据库结构与初始化](DATABASE.md)。
 
-已有实例升级前备份私有运行目录；更新代码不清空库、不重建收件游标、不再次运行首次 activate。安装与升级仍需按下面的路径、网络和模型配置逐项核对。软件版本 1.2.0 不改变人格 V2 的核心段落。
+已有实例升级前备份私有运行目录；更新代码不清空库、不重建收件游标、不再次运行首次 activate。安装与升级仍需按下面的路径、网络和模型配置逐项核对。软件版本 1.2.1 不改变人格 V2 的核心段落。
 
 ## 1. 依赖与主机检查
 
@@ -278,7 +300,7 @@ python3 scripts/backup-character-state.py restore-drill '<SNAPSHOT_DIRECTORY>' -
 ## 可复制的 AI 部署提示词
 
 ```text
-请在当前 Linux 主机部署 https://github.com/Yaro-lu/ruanruan 的 V1.2.0。先读取 README.md、AGENTS.md、desktop/AGENTS.md 和 docs/DEPLOYMENT.md，并确认代码版本和当前部署用户。
+请在当前 Linux 主机部署 https://github.com/Yaro-lu/ruanruan 的 V1.2.1。先读取 README.md、AGENTS.md、desktop/AGENTS.md 和 docs/DEPLOYMENT.md，并确认代码版本和当前部署用户。
 1. 检查是否已有实例、运行时、磁盘/内存、端口和 Docker 网络。新装从空数据目录初始化，升级先备份，仅变更本项目。
 2. 列出需要我准备的微信登录、管理员绑定、模型端点和可选服务。请告诉我凭据文件位置与权限，由我在本机填写。按角色示例配置 M0–M3，并报告实际选中的供应方、模型、推理档位和调用方式。
 3. 在本机完成依赖安装、桌面构建和临时目录离线验证；写入私有配置、人格 V2 链接和项目子网，安装 systemd 及人工接管，先启动登录桌面。提供我可以打开的本机入口。

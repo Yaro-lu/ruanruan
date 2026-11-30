@@ -10,7 +10,7 @@ import type { MemoryDocument } from '../src/semantic-memory.js';
 
 const root = mkdtempSync(join(tmpdir(), 'embedding-profiles-'));
 process.env.WCB_DATA_DIR = root;
-const { createEmbedder, embeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE } = await import('../src/embeddings.js');
+const { createEmbedder, embeddingConfig, memoryEmbeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE } = await import('../src/embeddings.js');
 const { createSemanticMemory } = await import('../src/semantic-memory.js');
 test.after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -54,12 +54,35 @@ test('legacy config remains valid and another compatible provider requires its a
 test('embedding identity includes the encoder recipe but excludes credentials and request policy', () => {
   assert.equal(embeddingProfile(legacy).id, LEGACY_EMBEDDING_PROFILE.id);
   const profile = embeddingProfile(custom);
-  assert.equal(embeddingProfile({ ...custom, apiKey: 'rotated', proxyUrl: 'http://proxy.invalid', queryTimeoutMs: 3000, maxDistance: 0.5 }).id, profile.id);
+  assert.equal(embeddingProfile({ ...custom, apiKey: 'rotated', proxyUrl: 'http://proxy.invalid', queryTimeoutMs: 3000, maxDistance: 0.5, indexBatchSize: 20 }).id, profile.id);
   for (const change of [{ provider: 'other' }, { baseUrl: 'https://another.invalid/v1' }, { model: 'encoder-b' },
     { modelRevision: 'v2' }, { dimensions: 4 }, { documentPrefix: 'passage: ' }, { queryPrefix: 'query: ' },
     { normalization: 'l2' as const }, { preprocessingVersion: 'clean-v2' }, { chunkVersion: 'chat-v3' }, { sendDimensions: false }])
     assert.notEqual(embeddingProfile({ ...custom, ...change }).id, profile.id, JSON.stringify(change));
   assert.doesNotMatch(JSON.stringify(profile), /test-only|apiKey|proxyUrl/);
+});
+
+test('memory provider keeps shared OpenAI credentials separate and bounds backfill requests', async () => {
+  const directory = join(root, 'memory-provider');
+  const providers = join(directory, 'providers');
+  mkdirSync(providers, { recursive: true });
+  writeFileSync(join(providers, 'openai-embeddings.json'), JSON.stringify(legacy));
+  assert.equal(memoryEmbeddingConfig(directory)?.model, legacy.model);
+
+  const path = join(providers, 'memory-embeddings.json');
+  writeFileSync(path, JSON.stringify({ ...custom, indexBatchSize: 20 }));
+  const config = memoryEmbeddingConfig(directory)!;
+  assert.equal(config.model, custom.model);
+  assert.equal(embeddingConfig(directory)?.baseUrl, legacy.baseUrl);
+  const index = createSemanticMemory(directory, 'memory-provider');
+  index.sync(Array.from({ length: 21 }, (_, i) => note(String(i))));
+  assert.equal((await index.index(config)).indexed, 20);
+  assert.equal((await index.index(config)).indexed, 1);
+  assert.deepEqual(calls.map(request => request.input.length), [20, 1]);
+
+  writeFileSync(path, JSON.stringify({ ...custom, indexBatchSize: 0 }));
+  assert.equal(memoryEmbeddingConfig(directory), undefined);
+  assert.equal(embeddingConfig(directory)?.model, legacy.model);
 });
 
 test('compatible API adapter handles query/document instructions, optional dimensions and normalization', async () => {

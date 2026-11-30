@@ -12,6 +12,8 @@ export interface LlmProvider {
 export interface LlmConfiguration {
   active: string; providers: Record<string, LlmProvider>;
   scope?: 'foreground' | 'character';
+  generationProvider?: string;
+  visualRecovery?: { model: string; reasoningEffort: ReasoningEffort };
 }
 const validId = (id: string) => /^[a-z][a-z0-9_]{0,31}$/u.test(id);
 export function readLlmConfiguration(directory = DATA_DIR): LlmConfiguration {
@@ -32,34 +34,48 @@ export function readLlmConfiguration(directory = DATA_DIR): LlmConfiguration {
     if (url.username || url.password || url.search || url.hash || 'apiKey' in p) throw new Error('Keep LLM credentials in the separate provider credential file');
   }
   if (value.active !== 'codex' && !value.providers[value.active]) throw new Error('Selected LLM provider is not configured');
+  if (value.generationProvider !== undefined
+    && (typeof value.generationProvider !== 'string' || !validId(value.generationProvider)
+      || !Object.hasOwn(value.providers, value.generationProvider))) {
+    throw new Error('Generation LLM provider is not configured');
+  }
   return value;
 }
-export function selectedChatLlm(directory = DATA_DIR) {
+export function selectedChatLlm(directory = DATA_DIR, role?: 'generation') {
   const config = readLlmConfiguration(directory);
-  const id = config.active;
+  const id = role === 'generation' ? config.generationProvider ?? config.active : config.active;
   return { id, provider: id === 'codex' ? undefined : config.providers[id], scope: config.scope ?? 'foreground' };
 }
+const apiEndpoint = (id: string) => ({ llmProvider: id, modelProvider: `wcb_${id}` });
+
 export function withChatLlm(options: CodexRunOptions, directory = DATA_DIR): CodexRunOptions {
   // A durable job pins its target. Changing the active selector must not move
   // an already-running foreground generation to another supplier.
   if (options.llmProvider) return options;
   if (options.profile === 'work') return options;
-  const { id, provider, scope } = selectedChatLlm(directory);
+  const config = readLlmConfiguration(directory);
+  const scope = config.scope ?? 'foreground';
   if (options.profile === 'consolidation' && scope !== 'character') return options;
+  const generationProvider = options.profile === 'companion' ? config.generationProvider : undefined;
+  const id = generationProvider ?? config.active;
+  const provider = id === 'codex' ? undefined : config.providers[id];
   if (!provider) return options;
-  const model = provider.useRoleModels ? options.model ?? provider.model : provider.model;
-  const reasoningEffort = provider.useRoleModels ? options.reasoningEffort ?? provider.reasoningEffort : provider.reasoningEffort;
-  const serviceTier = provider.useRoleModels ? options.serviceTier ?? 'default' : 'default';
-  const endpoint = { llmProvider: id, modelProvider: `wcb_${id}` };
+  const useRoleModels = generationProvider !== undefined || provider.useRoleModels;
+  const model = useRoleModels ? options.model ?? provider.model : provider.model;
+  const reasoningEffort = useRoleModels ? options.reasoningEffort ?? provider.reasoningEffort : provider.reasoningEffort;
+  const serviceTier = useRoleModels ? options.serviceTier ?? 'default' : 'default';
+  const reviewEndpoint = scope === 'character' && config.active !== 'codex' ? apiEndpoint(config.active) : undefined;
   const originalTarget = { model: options.model, reasoningEffort: options.reasoningEffort, serviceTier: options.serviceTier };
   const reviewTarget = options.reviewTarget ?? originalTarget;
   const fingerprint = createHash('sha256').update(JSON.stringify([id, provider.baseUrl, model])).digest('hex').slice(0, 16);
-  return { ...options, llmProvider: id, llmFingerprint: fingerprint, modelProvider: `wcb_${id}`,
-    reviewTarget: scope === 'character' ? { ...reviewTarget, ...endpoint } : reviewTarget,
-    ...(scope === 'character' ? { repairTarget: { ...options.repairTarget ?? reviewTarget, ...endpoint } } : {}),
+  return { ...options, ...apiEndpoint(id), llmFingerprint: fingerprint,
+    reviewTarget: reviewEndpoint ? { ...reviewTarget, ...reviewEndpoint } : reviewTarget,
+    ...(reviewEndpoint ? { repairTarget: { ...options.repairTarget ?? reviewTarget, ...reviewEndpoint } } : {}),
     model, reasoningEffort, serviceTier,
     contextWindow: provider.contextWindow ?? options.contextWindow,
     threadConfig: { ...options.threadConfig,
+      // Keep the native runtime from sending a reasoning-summary request for this non-thinking model.
+      ...(generationProvider === 'deepseek' && reasoningEffort === 'none' ? { model_reasoning_summary: 'none' } : {}),
       ...(provider.contextWindow ? { model_context_window: provider.contextWindow } : {}) } };
 }
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createDesktopStore } from '../src/desktop/store.js';
+import { createDesktopSender } from '../src/desktop/channel.js';
 import { databaseSourceId, outgoingTextMatches,desktopReplyContext, type DatabaseMessageProof } from '../src/desktop/database-proof.js';
 import type { DesktopConfig } from '../src/desktop/config.js';
 import { createRoomStore } from '../src/desktop/room-context.js';
@@ -98,6 +99,47 @@ test('database delivery needs a new matching server-confirmed row and cannot reu
   const claim=f.store.claimDelivery()!;f.store.authorizeDelivery(next.id);
   assert.throws(()=>f.store.receipt({...receipt,id:next.id,leaseId:claim.leaseId!,database:f.proof('out')}),/already acknowledged/);
   assert.equal(f.store.getDelivery(next.id).status,'ready');
+});
+
+test('proactive authorization checks the queue in its transaction and yields to a new message in another chat', async t => {
+  const f = fixture(t);
+  f.config.multiUser = true;
+  f.config.contacts.push({ peerId: 'friend', uiLabel: '朋友', identityNote: 'fixture', kind: 'private', username: 'wxid_friend' });
+  const original = f.incoming(f.proof('in'));
+  f.store.takeIncoming();
+  f.store.finishIncoming(original.seq);
+
+  let reportAuthorization!: () => void;
+  const authorized = new Promise<void>(resolve => { reportAuthorization = resolve; });
+  const sender = createDesktopSender(f.config, {
+    store: f.store,
+    journalDirectory: f.config.queueDirectory,
+    pollMs: 2,
+    receiptTimeoutMs: 500,
+    beforeSend(readQueue) {
+      const status = readQueue ? readQueue() : f.store.status();
+      if (status.incoming.some(row => row.status === 'pending' || row.status === 'processing')) throw Error('new message takes priority');
+      if (readQueue) reportAuthorization();
+    },
+  });
+  const send = (id: string) => sender.inThread(undefined,
+    () => sender.sendText('owner', `desktop:${original.seq}`, '主动消息', id), 'companion');
+  const first = send('proactive-confirmed');
+  const delivery = f.store.claimDelivery()!;
+  await Promise.race([authorized, first]);
+  assert.equal(f.store.getDelivery(delivery.id).status, 'ready');
+  f.store.receipt({ id: delivery.id, leaseId: delivery.leaseId!, status: 'sent',
+    uiLabel: '管理者', database: f.proof('out', 2, '主动消息') });
+  assert.equal((await first).messageIdPresent, true);
+
+  const second = send('proactive-cancelled');
+  const rejected = assert.rejects(second, /new message takes priority/);
+  const claimed = f.store.claimDelivery()!;
+  const proof = { ...f.proof('in', 3), senderUsername: 'wxid_friend', conversationUsername: 'wxid_friend' };
+  f.store.incoming({ peerId: 'friend', uiLabel: '朋友', sourceMessageId: databaseSourceId(proof), text: proof.text, database: proof });
+  await rejected;
+  assert.equal(f.store.getDelivery(claimed.id).status, 'cancelled');
+  assert.equal(f.store.status().sendPaused, false);
 });
 
 test('database media receipts require the actual file hash without a screenshot or visual flag',t=>{
@@ -266,6 +308,21 @@ test('an unmatched image releases only its own lease and remains available for e
   assert.equal(restarted.reconcileReceipt({...receipt,status:'sent',database:proof}).status,'sent');
   assert.equal(restarted.getDelivery(next.id).status,'ready');
   assert.equal(restarted.claimDelivery(),undefined);
+});
+
+test('an unmatched video retains its original delivery without blocking newly queued replies',t=>{
+  const f=fixture(t),file=join(f.config.exchangeDirectory,'clip.mp4');
+  writeFileSync(file,'synthetic video bytes');
+  const task=f.store.enqueue({peerId:'owner',clientId:'video',kind:'video',file,context:'',profile:'control'});
+  const active=f.store.claimDelivery()!;f.store.authorizeDelivery(task.id);
+  const receipt={id:task.id,leaseId:active.leaseId!,uiLabel:'管理者'};
+  const result=f.store.receipt({...receipt,status:'uncertain',receiptIssue:'video-unmatched',error:'video hash not found'});
+  assert.equal(result.status,'uncertain');
+  assert.equal(f.store.status().sendPaused,false);
+  assert.equal(f.store.pendingReconciliation()[0].id,task.id);
+  assert.equal(f.store.enqueue({peerId:'owner',clientId:'video',kind:'video',file,context:'',profile:'control'}).status,'uncertain');
+  const text=f.store.enqueue({peerId:'owner',clientId:'later',kind:'text',text:'你好',context:'',profile:'control'});
+  assert.equal(f.store.claimDelivery()?.id,text.id);
 });
 
 test('receipt recovery never clears an independent account security pause',t=>{

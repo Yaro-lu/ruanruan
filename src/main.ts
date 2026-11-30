@@ -45,7 +45,7 @@ import { COMPANION_BASE, CHARACTER_CONFIG, conversationOptions } from './compani
 import { pendingConsolidation, consolidationOptions, commitConsolidation, failConsolidation, ensureConsolidationBackfill, CONSOLIDATION_IDLE_MS, CONSOLIDATION_INTERVAL_MS } from './consolidation.js';
 import { createLifeStore, LIFE_PROFILE } from './character-life.js';
 import { deliverChatMessages } from './utils/chat-reply.js';
-import { embeddingConfig } from './embeddings.js';
+import { memoryEmbeddingConfig } from './embeddings.js';
 import { characterDeliveryBlockedReason, needsCharacterReview,hasCharacterApproval } from './character-review.js';
 import {retainRuntimeFailure} from './runtime-notice.js';
 import { resolveCharacterMedia } from './character-media.js';
@@ -717,7 +717,7 @@ function scheduleIdleCompaction(
     const characterThread = !!chatOptions || (session.companionVersion ?? 0) >= 4;
     // The next real turn will rebuild delivered history on the selected
     // backend. Do not spend the old backend's quota compacting that old thread.
-    if (characterThread && (chatOptions?.llmProvider ?? 'codex') !== selectedChatLlm().id) return;
+    if (characterThread && (chatOptions?.llmProvider ?? 'codex') !== selectedChatLlm(undefined, 'generation').id) return;
     session.lastCompactionTokens = session.contextTokens;
     const job = createJob({ accountId: account.accountId, kind: 'compact', userText: '',
       fromUserId: session.jobFromUserId ?? account.userId, contextToken: session.jobContextToken ?? '',
@@ -745,7 +745,7 @@ function scheduleIndex(account: ChannelAccount, session: Session) {
   clearTimeout(indexTimers.get(account.accountId));
   indexTimers.set(account.accountId, setTimeout(async () => {
     try {
-      const config = embeddingConfig(), peer = session.jobFromUserId ?? account.userId;
+      const config = memoryEmbeddingConfig(), peer = session.jobFromUserId ?? account.userId;
       if ((desktopDeployHeld() || proactiveBusy()) || !peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6'
         || session.activeJobId || session.workJobId || session.state === 'processing'
         || queuedMessages.get(account.accountId)?.length) return;

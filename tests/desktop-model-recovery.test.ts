@@ -14,13 +14,13 @@ function fixture(t: TestContext) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const screenshotPath = join(directory, 'screen.png'); writeFileSync(screenshotPath, png);
   const input: RecoveryInput = { screenshotPath, failure: 'OCR missed the @ member', stage: 'mention',
-    target: { label: '钓友群', kind: 'group', mention: { username: 'wxid_j', name: '小Q', aliases: ['小Q同学'] } },
+    target: { label: '钓友群', kind: 'group', mention: { username: 'wxid_j', name: '小J', aliases: ['小J同学'] } },
     geometry: { x: 0, y: 0, width: 1200, height: 800 },
     allowedRegions: [{ id: 'mention_candidates', x: 300, y: 250, width: 350, height: 250 },
       { id: 'send_button', x: 1000, y: 700, width: 150, height: 80 },
       { id: 'conversation_candidates', x: 0, y: 100, width: 300, height: 500 }] };
   const locate: RecoveryDecision = { decision: 'locate', screen: 'chat', targetMatches: true,
-    point: { regionId: 'mention_candidates', x: 400, y: 300 }, observedText: '小Q', reason: '候选中只有这一项匹配名字' };
+    point: { regionId: 'mention_candidates', x: 400, y: 300 }, observedText: '小J', reason: '候选中只有这一项匹配名字' };
   return { directory, input, locate };
 }
 
@@ -102,9 +102,9 @@ test('manual provider selection is respected and quota failure never triggers fa
 
 test('candidate locations require the exact current target, correct stage and permitted pixels', t => {
   const f = fixture(t);
-  assert.equal(parseRecoveryDecision(JSON.stringify({ ...f.locate, observedText: '小Q同学' }), f.input).decision, 'locate');
+  assert.equal(parseRecoveryDecision(JSON.stringify({ ...f.locate, observedText: '小J同学' }), f.input).decision, 'locate');
   for (const wrong of [
-    { ...f.locate, observedText: '小Q2' },
+    { ...f.locate, observedText: '小J2' },
     { ...f.locate, point: { regionId: 'send_button', x: 1050, y: 740 } },
     { ...f.locate, point: { regionId: 'mention_candidates', x: 900, y: 300 } },
     { ...f.locate, point: { regionId: 'mention_candidates', x: 650, y: 300 } },
@@ -120,10 +120,10 @@ test('candidate locations require the exact current target, correct stage and pe
 });
 
 test('an ellipsized member can be located for mandatory native-chip verification without inventing its name',t=>{
-  const f=fixture(t),input={...f.input,target:{...f.input.target,mention:{username:'wxid_j',name:'测试员-蓝水笔-练习-纸夹样本-乙'}}};
-  assert.equal(parseRecoveryDecision(JSON.stringify({...f.locate,observedText:'测试员-蓝水笔-练...'}),input).decision,'locate');
+  const f=fixture(t),input={...f.input,target:{...f.input.target,mention:{username:'wxid_j',name:'漫步者-飞利浦-联想-惠普影音-徐'}}};
+  assert.equal(parseRecoveryDecision(JSON.stringify({...f.locate,observedText:'漫步者-飞利浦-联...'}),input).decision,'locate');
   assert.throws(()=>parseRecoveryDecision(JSON.stringify({...f.locate,observedText:'另一个人...'}),input));
-  assert.throws(()=>parseRecoveryDecision(JSON.stringify({...f.locate,observedText:'测试员-蓝水笔-练'}),input));
+  assert.throws(()=>parseRecoveryDecision(JSON.stringify({...f.locate,observedText:'漫步者-飞利浦-联'}),input));
 });
 
 test('rejected model output records the exact validation reason and raw response privately',async t=>{

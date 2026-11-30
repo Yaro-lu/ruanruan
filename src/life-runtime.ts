@@ -7,7 +7,7 @@ import { runCodex, type CodexRunOptions, type CodexRunResult } from './codex/bri
 import {tokenUsage} from './usage.js';
 
 export function lifeRuntime(directory = DATA_DIR) {
-  let value: { backend?: string; apiModel?: string; codexModel?: string;reasoningEffort?:string; experienceVersion?:1|2 } = {};
+  let value: { backend?: string; apiModel?: string; codexModel?: string;reasoningEffort?:string; experienceVersion?:1|2|3 } = {};
   try { value = JSON.parse(readFileSync(join(directory, 'providers', 'heartbeat.json'), 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Invalid heartbeat configuration'); }
   if (value.backend !== undefined && !['api', 'codex'].includes(value.backend)) throw new Error('Invalid heartbeat backend');
@@ -15,7 +15,7 @@ export function lifeRuntime(directory = DATA_DIR) {
   const provider = value.backend === 'api' ? 'api' : 'codex';
   return { provider, model: provider === 'api' ? value.apiModel ?? 'gpt-6-luna' : value.codexModel ?? 'gpt-6-luna',
     reasoningEffort: (value.reasoningEffort??'low') as 'low'|'medium'|'high', serviceTier: 'default',
-    ...(value.experienceVersion === 2 ? {experienceVersion:2 as const} : {}) } as const;
+    ...(value.experienceVersion === 2 || value.experienceVersion === 3 ? {experienceVersion:value.experienceVersion} : {}) } as const;
 }
 
 // The same life prompt and outcome validation are used on both providers.
@@ -34,7 +34,8 @@ export async function runLife(options: CodexRunOptions & { maxOutputTokens?: num
         headers: { authorization: `Bearer ${credentials.apiKey}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model: options.model ?? 'gpt-6-luna', reasoning: { effort: options.reasoningEffort ?? 'low' },
           instructions: [options.baseInstructions, options.developerInstructions].filter(Boolean).join('\n\n'),
-          input: `请用 JSON 输出。\n${options.prompt}`, text: { format: { type: 'json_object' } }, max_output_tokens: options.maxOutputTokens ?? 2048,
+          input: `请用 JSON 输出。\n${options.prompt}`, text: { format: options.outputSchema
+            ? {type:'json_schema',name:'ruanruan_life_scene',strict:true,schema:options.outputSchema} : { type: 'json_object' } }, max_output_tokens: options.maxOutputTokens ?? 2048,
           service_tier: 'default', store: false }),
         ...(dispatcher ? { dispatcher } : {}),
       });

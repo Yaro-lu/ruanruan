@@ -1,0 +1,8 @@
+[Unit]
+Description=Ruanruan image generation budget
+
+[Slice]
+MemoryHigh=640M
+MemoryMax=1024M
+MemorySwapMax=256M
+CPUWeight=30

@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 from wechat_ai_bot.models import UserInfo
 from live_database import LiveDatabaseService as LinuxDatabaseService
@@ -129,6 +130,14 @@ class DesktopSendVerifier(SendVerifier):
         return matches
 
     def _content_matches(self, action, row):
+        if action.action_type == RPAActionType.SEND_FILE and getattr(action,'delivery_kind',None)=='video' and row[2]==43:
+            text=chat_message_text(row[12],row[15],chat_username=self.username,sender_username=self.sender)
+            try:root=ElementTree.fromstring(text)
+            except (ElementTree.ParseError,ValueError):return False
+            video=root if root.tag=='videomsg' else root.find('videomsg') if root.tag=='msg' else None
+            # Only the video digest identifies the attachment. A thumbnail or
+            # an embedded/quoted video's hash cannot confirm this send.
+            return video is not None and bool(self.file_md5) and video.get('md5','').strip().lower()==self.file_md5
         if action.action_type == RPAActionType.SEND_TEXT_MESSAGE and action.at_user_name:
             # The picker can show a personal remark while the native chip uses
             # a room/global nickname. All names come from this member's contact

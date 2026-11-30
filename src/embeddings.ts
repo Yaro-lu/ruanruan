@@ -12,7 +12,7 @@ export interface EmbeddingConfig {
   provider?: string; modelRevision?: string;
   documentPrefix?: string; queryPrefix?: string;
   normalization?: 'none' | 'l2'; preprocessingVersion?: string; chunkVersion?: string;
-  sendDimensions?: boolean; maxDistance?: number;
+  sendDimensions?: boolean; maxDistance?: number; indexBatchSize?: number;
 }
 const defaults = { baseUrl: 'https://api.openai.com/v1', model: 'text-embedding-3-small', dimensions: 1536 };
 
@@ -41,21 +41,34 @@ export function embeddingProfile(config: EmbeddingConfig) {
 }
 export const LEGACY_EMBEDDING_PROFILE = embeddingProfile({ ...defaults, apiKey: '', queryTimeoutMs: 1000 });
 
+function readEmbeddingConfig(path: string): EmbeddingConfig | undefined {
+  const c = JSON.parse(readFileSync(path, 'utf8'));
+  if (!c || typeof c.apiKey !== 'string' || !c.apiKey.trim() || typeof c.model !== 'string' || typeof c.baseUrl !== 'string') return;
+  const dimensions = c.dimensions ?? (c.model === defaults.model ? defaults.dimensions : undefined);
+  const config: EmbeddingConfig = { ...c, baseUrl: normalizedBaseUrl(c.baseUrl), dimensions,
+    queryTimeoutMs: Math.min(3000, Math.max(200, Number(c.queryTimeoutMs) || 1000)) };
+  for (const key of ['provider', 'modelRevision', 'documentPrefix', 'queryPrefix', 'preprocessingVersion', 'chunkVersion'] as const)
+    if (config[key] !== undefined && typeof config[key] !== 'string') return;
+  if (config.normalization !== undefined && !['none', 'l2'].includes(config.normalization)) return;
+  if (config.sendDimensions !== undefined && typeof config.sendDimensions !== 'boolean') return;
+  if (config.maxDistance !== undefined && (!Number.isFinite(config.maxDistance) || config.maxDistance < 0 || config.maxDistance > 2)) return;
+  if (config.indexBatchSize !== undefined && (!Number.isInteger(config.indexBatchSize) || config.indexBatchSize < 1 || config.indexBatchSize > 64)) return;
+  embeddingProfile(config);
+  return config;
+}
+
 export function embeddingConfig(directory = DATA_DIR): EmbeddingConfig | undefined {
   try {
-    const c = JSON.parse(readFileSync(process.env.WCB_EMBEDDINGS_CONFIG ?? join(directory, 'providers', 'openai-embeddings.json'), 'utf8'));
-    if (!c || typeof c.apiKey !== 'string' || !c.apiKey.trim() || typeof c.model !== 'string' || typeof c.baseUrl !== 'string') return;
-    const dimensions = c.dimensions ?? (c.model === defaults.model ? defaults.dimensions : undefined);
-    const config: EmbeddingConfig = { ...c, baseUrl: normalizedBaseUrl(c.baseUrl), dimensions,
-      queryTimeoutMs: Math.min(3000, Math.max(200, Number(c.queryTimeoutMs) || 1000)) };
-    for (const key of ['provider', 'modelRevision', 'documentPrefix', 'queryPrefix', 'preprocessingVersion', 'chunkVersion'] as const)
-      if (config[key] !== undefined && typeof config[key] !== 'string') return;
-    if (config.normalization !== undefined && !['none', 'l2'].includes(config.normalization)) return;
-    if (config.sendDimensions !== undefined && typeof config.sendDimensions !== 'boolean') return;
-    if (config.maxDistance !== undefined && (!Number.isFinite(config.maxDistance) || config.maxDistance < 0 || config.maxDistance > 2)) return;
-    embeddingProfile(config);
-    return config;
+    return readEmbeddingConfig(process.env.WCB_EMBEDDINGS_CONFIG ?? join(directory, 'providers', 'openai-embeddings.json'));
   } catch { return; }
+}
+
+export function memoryEmbeddingConfig(directory = DATA_DIR): EmbeddingConfig | undefined {
+  try {
+    return readEmbeddingConfig(join(directory, 'providers', 'memory-embeddings.json'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return embeddingConfig(directory);
+  }
 }
 export function createEmbedder(config: EmbeddingConfig, request: typeof fetch = fetch) {
   const profile = embeddingProfile(config);

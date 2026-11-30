@@ -158,6 +158,14 @@ export function createConversationStore(accountId: string, peerId: string, direc
       WHERE ? IS NULL OR (SELECT profile FROM contexts WHERE message_id=messages.id)=?
       ORDER BY at DESC,seq DESC LIMIT ?`).all(profile ?? null, profile ?? null, limit).reverse().map(decode));
   }
+  function recentOutgoingTexts(limit: number, profile: ConversationProfile): string[] {
+    return use(db => db.prepare(`SELECT payload FROM messages
+      WHERE direction='out' AND (SELECT profile FROM contexts WHERE message_id=messages.id)=?
+      ORDER BY at DESC,seq DESC LIMIT ?`).all(profile,limit).reverse().map(row => {
+        const items = JSON.parse(String(row.payload))?.item_list;
+        return Array.isArray(items) ? items.map(item => item?.text_item?.text ?? '').join('\n') : '';
+      }));
+  }
   function latestSequence() { return use(db => Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM messages').get()!.seq)); }
   function since(sequence: number, limit = 32): ConversationMessage[] {
     return use(db => db.prepare(`SELECT ${projection} FROM messages WHERE seq>? ORDER BY seq LIMIT ?`).all(sequence, limit).map(decode));
@@ -264,5 +272,5 @@ export function createConversationStore(accountId: string, peerId: string, direc
     });
     return rankMemories(rows.map(row => ({ ...row, kind: 'message' })), query).slice(0, 5);
   }
-  return { path, record, setProfile, sourceRevision, markSeen, recent, latestSequence, since, byIds, bySourceId, annotateMedia, annotateReceivedMedia,recentMedia, prepare, search };
+  return { path, record, setProfile, sourceRevision, markSeen, recent, recentOutgoingTexts, latestSequence, since, byIds, bySourceId, annotateMedia, annotateReceivedMedia,recentMedia, prepare, search };
 }

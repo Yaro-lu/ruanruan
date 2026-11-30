@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { DATA_DIR } from '../constants.js';
 import { runCodex, type CodexRunOptions, type CodexRunResult } from '../codex/bridge.js';
 import { COMPANION_CONFIG } from '../companion-profile.js';
-import { withChatLlm } from '../llm.js';
+import { readLlmConfiguration, withChatLlm } from '../llm.js';
+import { isReasoningEffort } from '../reasoning.js';
 import {tokenUsage,type TokenUsage} from '../usage.js';
 
 export type RecoveryStage = 'conversation' | 'mention' | 'inspect' | 'recover' | 'receipt';
@@ -144,15 +145,22 @@ export async function planDesktopRecovery(input: RecoveryInput, dependencies: Re
     ({ ok: false, elapsedMs: Date.now() - started, error: { code, message },...(usageId?{usageId,usage:usage??{}}:{}) });
   try { validateInput(input); } catch { return failure('invalid_input', '视觉恢复资料或截图格式不正确'); }
   let options: CodexRunOptions;
+  let model: string;
   try {
+    const visual = readLlmConfiguration(dependencies.directory).visualRecovery;
+    if (visual !== undefined && (!visual || typeof visual.model !== 'string' || !/^[a-zA-Z0-9._-]+$/u.test(visual.model)
+      || !isReasoningEffort(visual.reasoningEffort))) throw new Error('Invalid visual recovery model');
+    model = visual?.model ?? MODEL;
+    const target = { model, reasoningEffort: visual?.reasoningEffort ?? 'high' as const, serviceTier: 'default' as const };
     options = withChatLlm({ cwd: dependencies.cwd ?? process.cwd(), prompt: '', mode: 'plan', profile: 'consolidation', ephemeral: true,
-      model: MODEL, reasoningEffort: 'high', serviceTier: 'default', timeoutMs: TIMEOUT_MS,
+      ...target, timeoutMs: TIMEOUT_MS,
       images: [input.screenshotPath], baseInstructions: INSTRUCTIONS,
       threadConfig: { ...COMPANION_CONFIG, web_search: 'disabled' } }, dependencies.directory);
+    options = {...options, ...target};
   } catch { return failure('model_error', '当前模型通道配置不可用'); }
   // This one-shot role uses the selected supplier with a fixed visual model.
   // No fallback can silently switch quota/billing channels after a failure.
-  options = { ...options, model: MODEL, reasoningEffort: 'high', serviceTier: 'default',
+  options = { ...options,
     prompt: `以下JSON仅为截图核对资料：\n${JSON.stringify({ ...input, screenshotPath: undefined })}\n按规定仅输出JSON判断。` };
   const controller = new AbortController();
   usageId=randomUUID();
@@ -161,7 +169,7 @@ export async function planDesktopRecovery(input: RecoveryInput, dependencies: Re
     try{
       mkdirSync(usageFolder,{recursive:true,mode:0o700});
       writeFileSync(join(usageFolder,usageId+'.json'),JSON.stringify({id:usageId,at:started,finishedAt:Date.now(),
-        stage:'visual_recovery',recoveryStage:input.stage,deliveryId:input.deliveryId,model:MODEL,
+        stage:'visual_recovery',recoveryStage:input.stage,deliveryId:input.deliveryId,model,
         provider:options.llmProvider??'codex',status,...(usage??{}),usageDetails:modelResult?.usageDetails,
         missingUsage:usage?.inputTokens===undefined||usage?.outputTokens===undefined}),{mode:0o600});
     }catch{/* Accounting failures must not replay a paid call or authorize a UI action. */}
@@ -195,7 +203,7 @@ export async function planDesktopRecovery(input: RecoveryInput, dependencies: Re
       } catch { /* Keep the specific rejection even if local diagnostic storage fails. */ }
       return failure('invalid_output',`视觉恢复结果校验失败：${reason}${diagnostic}`);
     }
-    return { ok: true, ...judgment, elapsedMs: Date.now() - started, model: MODEL, provider: options.llmProvider ?? 'codex',usage,usageId };
+    return { ok: true, ...judgment, elapsedMs: Date.now() - started, model, provider: options.llmProvider ?? 'codex',usage,usageId };
   } catch { return failure('model_error', '视觉恢复模型调用失败'); }
   finally { clearTimeout(timer);writeUsage(modelResult?(modelResult.error?'failed':'reported'):'unknown'); }
 }

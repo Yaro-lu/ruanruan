@@ -7,6 +7,7 @@ import { createWechatTools } from '../wechat-tools.js';
 import { characterDialogueInput } from '../companion-profile.js';
 import {conversationThreadTitle,isCharacterThreadTitle} from '../thread-continuity.js';
 import {sumReportedUsage,tokenUsage} from '../usage.js';
+import { characterSectionCoordinator } from '../thread-sections.js';
 
 // A private local relay owns one official stdio app-server. Workers only own
 // their socket; turn/completed does not wait for CLI/SessionEnd shutdown.
@@ -28,6 +29,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   let sequence = 0;
   let toolCalls = 0;
   let threadId = options.threadId;
+  let pendingTitle: string | undefined;
   let turnId: string | undefined;
   let submitted = false;
   let finished = false;
@@ -55,10 +57,10 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   let resolveTurn!: (result: CodexRunResult) => void;
   const done = new Promise<CodexRunResult>(resolve => { resolveTurn = resolve; });
   const send = (value: unknown) => connection.write(JSON.stringify(value) + '\n');
-  const request = (method: string, params: unknown): Promise<any> => new Promise((resolve, reject) => {
+  const request = (method: string, params: unknown, timeoutMs = 30000): Promise<any> => new Promise((resolve, reject) => {
     if (finished) { reject(new Error('Codex 连接已结束')); return; }
     const id = ++sequence;
-    const deadline = setTimeout(() => { pending.delete(id); reject(new Error(`Codex ${method} 未响应`)); }, 30000);
+    const deadline = setTimeout(() => { pending.delete(id); reject(new Error(`Codex ${method} 未响应`)); }, timeoutMs);
     pending.set(id, { method, resolve, reject, timer: deadline });
     send({ id, method, params });
   });
@@ -187,6 +189,13 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
       if(typeof p.delta==='string')options.onTextDelta?.(p.delta);
     } else if (message.method === 'item/started' || message.method === 'item/completed') {
       const item = p.item;
+      if(item.type==='imageGeneration'){
+        // The native image tool owns its saved file. Retain provenance and the
+        // path for the caller, without copying base64 bitmap data into logs.
+        const {result,...metadata}=item;
+        emit({type:message.method.replace('/','.'),item:{...metadata,type:'image_generation'}});
+        return;
+      }
       const type = ({ agentMessage: 'agent_message', commandExecution: 'command_execution', fileChange: 'file_change', contextCompaction: 'context_compaction' } as Record<string, string>)[item.type];
       if (!type) return;
       const normalized = { ...item, type, exit_code: item.exitCode,
@@ -211,6 +220,12 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
       contextWindow = p.tokenUsage.modelContextWindow ?? undefined;
       emit({ type: 'turn.completed', usage: { input_tokens: p.tokenUsage.last.inputTokens } });
     } else if (message.method === 'turn/completed') {
+      // The relay owns the native request after the worker disconnects. A
+      // slow title update must never hold a reply or start another turn.
+      if (pendingTitle) {
+        send({ id: ++sequence, method: 'thread/name/set', params: { threadId, name: pendingTitle } });
+        pendingTitle = undefined;
+      }
       if (p.turn.status === 'completed') finish(timedOut ? 'Codex 调用超时；原任务未自动重跑。' : undefined);
       else finish(p.turn.error?.message ?? (cancelled ? '任务已停止；已完成的操作不会自动撤销。' : `Codex 轮次状态：${p.turn.status}`));
     }
@@ -235,9 +250,26 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     });
     threadId = loaded.thread.id;
     if (loaded.thread.status?.type === 'active') throw new Error('原线程已有运行中的任务，未重复启动；请先核查该任务。');
+    if (process.env.WCB_THREAD_SECTIONS === '1' && !ephemeral && !loaded.thread.ephemeral && options.profile === 'companion' && options.conversation
+      && process.env.WCB_ENTRY_ROLE !== 'control') {
+      const deadline = Date.now() + 1000;
+      try {
+        await characterSectionCoordinator((method, params) => {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return Promise.reject(new Error('Native section assignment deferred to the owning runtime'));
+          return request(method, params, remaining);
+        }).ensure(loaded.thread);
+      }
+      catch (error) {
+        // Metadata failure must not discard a reply or rotate the conversation.
+        // The owning relay also reconciles production threads after completion
+        // and restart, so a transient failure is retried without another turn.
+        emit({ type: 'thread.section.deferred', thread_id: threadId, error: String(error) });
+      }
+    }
     const title=conversationThreadTitle(options);
     if (!ephemeral && title && loaded.thread.name!==title && (!loaded.thread.name||isCharacterThreadTitle(loaded.thread.name))) {
-      await request('thread/name/set', { threadId, name:title });
+      pendingTitle = title;
     }
     emit({ type: 'thread.started', thread_id: threadId });
     if (cancelled || finished) { finish('任务已停止；未启动执行。'); return await done; }
@@ -251,7 +283,8 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     }
     const started = await request('turn/start', { threadId, input: [
       { type: 'text', text, text_elements: [] }, ...(options.images ?? []).map(path => ({ type: 'localImage', path })),
-    ], model: options.model, serviceTier, effort: options.reasoningEffort ?? 'medium' });
+    ], model: options.model, serviceTier, effort: options.reasoningEffort ?? 'medium',
+      ...(options.outputSchema ? {outputSchema:options.outputSchema} : {}) });
     turnId = started.turn.id;
     if (options.nextInput && options.profile === 'companion') steerTimer = setInterval(() => { void steer(); }, 150);
     if (cancelled) void interrupt();

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { DATA_DIR } from './constants.js';
 import { createProactiveStore, proactiveDay, proactiveLifePause, readProactiveLifePause, type ProactiveAttempt, type ProactiveCandidate } from './proactive.js';
 import { loadDesktopConfig } from './desktop/config.js';
-import { createDesktopStore } from './desktop/store.js';
+import { createDesktopStore, type DesktopQueueStatusReader } from './desktop/store.js';
 import { createDesktopSender } from './desktop/channel.js';
 import { deploymentHeld } from './desktop/deployment-hold.js';
 import { createConversationStore, type ConversationMessage } from './conversation.js';
@@ -49,6 +49,10 @@ export async function draftProactive(options:CodexRunOptions,memory:ReturnType<t
       {...raw,replyText:choice.text,characterUpdate:undefined,toolCalls:0},memory);
     const review=checked.characterReview;hooks.save({usage:{inputTokens:usage.inputTokens+(review?.inputTokens??0),
       outputTokens:usage.outputTokens+(review?.outputTokens??0),cachedInputTokens:usage.cachedInputTokens+(review?.cachedInputTokens??0)}});
+    if (hasCharacterApproval(checked) && review?.removedWechatExpressions?.length && !checked.replyText.trim()) {
+      hooks.save({status:'quiet'});
+      return;
+    }
     if(!hasCharacterApproval(checked)||!checked.replyText.trim()||checked.replyText.length>160||checked.replyText.includes('<<<')
       ||checked.replyText.includes('[[ASSET:')||checked.characterUpdate&&Object.keys(checked.characterUpdate).length
       ||checked.crossDeliveries?.length||checked.mediaCandidates?.length)throw Error('Proactive review did not approve text-only speech');
@@ -59,12 +63,12 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
   let controller:AbortController|undefined,working=false,stopped=false;
   const enabled=()=>{try{return JSON.parse(readFileSync(join(DATA_DIR,'proactive.json'),'utf8')).enabled===true;}catch{return false;}};
   const store=()=>createDesktopStore(loadDesktopConfig());
-  function available(initial=false) {
+  function available(initial = false, readQueue: DesktopQueueStatusReader = () => store().status()) {
     if(stopped||!enabled()||deploymentHeld()||foregroundBusy()
       ||readProactiveLifePause(join(DATA_DIR,'character-life')))return false;
     const health=JSON.parse(readFileSync(join(dirname(DATA_DIR),'transport-health.json'),'utf8'));
     if(health.phase!=='running'||!health.receiveEnabled||health.sendBlocked||Date.now()-health.updatedAt>30000)return false;
-    const status=store().status();
+    const status=readQueue();
     if(!status.enabled||status.paused||status.incoming.some(r=>['pending','processing'].includes(String(r.status))&&Number(r.count)>0))return false;
     if(initial&&(status.uiBusy||status.outgoing.some(r=>['queued','claimed','ready'].includes(String(r.status))&&Number(r.count)>0)))return false;
     return true;
@@ -133,14 +137,14 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
     const text=await draftProactive(options,memory,{run:runCodex,review:reviewCharacterReply,checkpoint:()=>guard(a),save:change=>state.update(a.id,change)});
     if(text===undefined)return;
     guard(a);state.update(a.id,{status:'sending',text});
-    const sender=createDesktopSender(loadDesktopConfig(),{journalAccountId:a.accountId,beforeSend:()=>guard(a)});
+    const sender=createDesktopSender(loadDesktopConfig(),{journalAccountId:a.accountId,beforeSend:readQueue=>guard(a,readQueue)});
     const ack=await sender.inThread(undefined,()=>sender.sendText(a.peerId,a.token,text,a.id),'companion');
     const confirmed=store().deliveryByClient(a.id);
     if(!ack.messageIdPresent||confirmed?.status!=='sent'||!confirmed.evidence?.database?.serverId)throw Error('Proactive receipt not confirmed');
     state.update(a.id,{status:'sent',sentAt:confirmed.evidence.observedAt});
   }
-  function guard(a:ProactiveAttempt) {
-    if(controller?.signal.aborted||Date.now()>a.expiresAt||!available())throw Error('Proactive opportunity cancelled');
+  function guard(a: ProactiveAttempt, readQueue?: DesktopQueueStatusReader) {
+    if(controller?.signal.aborted||Date.now()>a.expiresAt||!available(false, readQueue))throw Error('Proactive opportunity cancelled');
     const current=runtimes().find(r=>r.account.accountId===a.accountId)?.session;
     if(!current||current.jobContextToken!==a.token||(current.lastInputAt??0)>a.at)throw Error('New private message takes priority');
   }

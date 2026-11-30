@@ -831,7 +831,7 @@ def _deliver(reader, settings, delivery, health=None):
             return True
         except Exception as exc:
             fatal=isinstance(exc,DesktopSecurityError)
-            inspect_image_receipt=(delivery['kind']=='image' and clicked is not None and isinstance(exc,ReceiptUnmatched))
+            inspect_media_receipt=(delivery['kind'] in ('image','video') and clicked is not None and isinstance(exc,ReceiptUnmatched))
             if not fatal:
                 # Reserve the single bounded recovery before taking a slow
                 # screenshot/OCR, rather than trying to renew an expired lease.
@@ -862,7 +862,7 @@ def _deliver(reader, settings, delivery, health=None):
                 try:
                     if attempted:
                         # Only re-read acknowledgements. Never repeat the send click.
-                        confirmation=confirm_delivery(reader,settings,delivery,3 if inspect_image_receipt else 15) or {}
+                        confirmation=confirm_delivery(reader,settings,delivery,3 if inspect_media_receipt and delivery['kind']=='image' else 15) or {}
                         print(json.dumps({'event':'sent','kind':delivery['kind'],'serverAcknowledged':True,'recovered':True,**timings,**confirmation}),flush=True)
                         return True
                     if attempt==0:
@@ -882,16 +882,16 @@ def _deliver(reader, settings, delivery, health=None):
             receipt={'id':delivery['id'],'leaseId':lease,
                 'status':'uncertain' if attempted else 'rejected','uiLabel':settings['uiLabel'],
                 'error':str(exc)[:240]+'; reviewed reply retained for recovery'}
-            if inspect_image_receipt and inspected and inspected['ownerVisible'] and isinstance(exc,ReceiptUnmatched):
+            if inspect_media_receipt and inspected and inspected['ownerVisible'] and isinstance(exc,ReceiptUnmatched):
                 try:editor_cleared=compose_is_empty(reader,inspected['geometry'])
                 except Exception:editor_cleared=False
-                if editor_cleared:receipt['receiptIssue']='image-unmatched'
+                if editor_cleared:receipt['receiptIssue']=delivery['kind']+'-unmatched'
             try:
                 result=bridge_call('receipt',receipt)
             finally:
                 if fatal:raise exc
-            if receipt.get('receiptIssue') and result.get('imageReceiptDeferredAt') is not None:
-                print(json.dumps({'event':'image-receipt-deferred','delivery':delivery['id'],
+            if receipt.get('receiptIssue') and result.get('mediaReceiptDeferredAt') is not None:
+                print(json.dumps({'event':delivery['kind']+'-receipt-deferred','delivery':delivery['id'],
                     'totalMs':round((time.monotonic()-started)*1000)}),flush=True)
                 return False
             if attempted:

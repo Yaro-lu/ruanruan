@@ -53,20 +53,23 @@ class DeliveryRecoveryTests(unittest.TestCase):
         self.assertEqual(receipts[-1]['status'],'rejected')
         self.assertEqual(sum(action=='click' and args['x']==907 for action,args in calls),1)
 
-    def test_unmatched_image_is_deferred_only_with_verified_target_and_working_database(self):
+    def test_unmatched_media_is_deferred_only_with_verified_target_and_working_database(self):
         screen={'ownerVisible':True,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640},'sendButtons':[(907,673)]}
         with patch.object(driver,'ensure_owner',return_value=screen),patch.object(driver,'inspected_view',return_value=screen),\
              patch.object(driver,'measured_read',return_value={'enabled':True}):
-            for visible,empty,error,deferred in ((True,True,driver.ReceiptUnmatched,True),
-                    (True,False,driver.ReceiptUnmatched,False),(False,True,driver.ReceiptUnmatched,False),
-                    (True,True,driver.ReaderConnectionError,False)):
-                with self.subTest(visible=visible,empty=empty,error=error):
+            for kind,visible,empty,error,deferred in (
+                    ('image',True,True,driver.ReceiptUnmatched,True),
+                    ('video',True,True,driver.ReceiptUnmatched,True),
+                    ('video',True,False,driver.ReceiptUnmatched,False),
+                    ('video',False,True,driver.ReceiptUnmatched,False),
+                    ('video',True,True,driver.ReaderConnectionError,False)):
+                with self.subTest(kind=kind,visible=visible,empty=empty,error=error):
                     receipts=[]
                     def bridge(action,args):
                         if action!='receipt':return {}
                         receipts.append(args)
-                        return {'imageReceiptDeferredAt':123} if 'receiptIssue' in args else {}
-                    delivery={'id':'picture','leaseId':'lease','kind':'image','desktopPath':'/exchange/outgoing/picture'}
+                        return {'mediaReceiptDeferredAt':123} if 'receiptIssue' in args else {}
+                    delivery={'id':'attachment','leaseId':'lease','kind':kind,'desktopPath':'/exchange/outgoing/attachment'}
                     with patch.object(driver,'control',return_value={}) as control,\
                          patch.object(driver,'compose_is_empty',side_effect=[True,empty]),\
                          patch.object(driver,'confirm_delivery',side_effect=[driver.ReceiptUnmatched('pending'),error('pending')]) as confirm,\
@@ -75,9 +78,9 @@ class DeliveryRecoveryTests(unittest.TestCase):
                         if deferred:self.assertFalse(driver.deliver(None,{'uiLabel':'群'},delivery))
                         else:
                             with self.assertRaises(driver.UncertainDelivery):driver.deliver(None,{'uiLabel':'群'},delivery)
-                    self.assertEqual([call.args[-1] for call in confirm.call_args_list],[5,3])
+                    self.assertEqual([call.args[-1] for call in confirm.call_args_list],[5,3] if kind=='image' else [12,15])
                     self.assertEqual(sum(call.args[0]=='click' and call.args[1]['x']==907 for call in control.call_args_list),1)
-                    self.assertEqual(receipts[0].get('receiptIssue'),'image-unmatched' if deferred else None)
+                    self.assertEqual(receipts[0].get('receiptIssue'),kind+'-unmatched' if deferred else None)
 
 
 if __name__=='__main__':unittest.main()

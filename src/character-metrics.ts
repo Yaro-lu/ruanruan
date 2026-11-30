@@ -8,7 +8,6 @@ const HOUR = 3600000, DAY = 24 * HOUR;
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
 const round = (n: number) => Math.round(n * 100) / 100;
 const date = (at: number) => new Date(at + 8 * HOUR).toISOString().slice(0, 10);
-const random = (key: string) => parseInt(createHash('sha256').update(key).digest('hex').slice(0, 8), 16) / 0x100000000;
 export const METRIC_DEFAULTS = { initialCash: 6000, monthlyIncome: 6000, salaryDay: 15, rent: 1500, utilities: 200,
   savingsPerMonth: 1200, savingsGoal: 30000, emergencyReserve: 300, dailyFood: 45, dailyTransport: 6 };
 export type MetricConfig = typeof METRIC_DEFAULTS;
@@ -125,7 +124,11 @@ export function createCharacterMetrics(directory = join(DATA_DIR, 'character-lif
             s.cash=round(s.cash-saving);s.savings=round(s.savings+saving);
           }
         }
-        if (h === 8 && asleep && s.lastWakeDay !== day) { s.mood=Math.floor(random(`wake:${day}`)*21)-10; s.moodKind='平静';s.moodReason='睡眠后的自然状态';s.lastWakeDay=day; }
+        if (h === 8 && asleep && s.lastWakeDay !== day) {
+          // Sleep softens yesterday's feeling through the same time decay;
+          // waking does not replace it with an unrelated random mood.
+          if(Math.abs(s.mood)<3){s.moodKind='平静';s.moodReason='';}s.lastWakeDay=day;
+        }
         if ([8,13,20].includes(h)) post(`food:${day}:${h}`,next,'food',-round(settings.dailyFood * (h===8?0.2:0.4)),'日常餐饮预算结算；单次吃饭不重复扣费');
         if (h===18 && boundary.getUTCDay()>=1 && boundary.getUTCDay()<=5) post(`transport:${day}`,next,'transport',-settings.dailyTransport,'日常通勤');
       }

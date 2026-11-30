@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import { createConversationStore } from '../src/conversation.js';
 import { memoryDirectory } from '../src/memory.js';
 import { randomUUID } from 'node:crypto';
 
-async function fixture(t: any, handle: (value: any, send: (value: unknown) => void, socket: any) => void) {
+async function fixture(t: any, handle: (value: any, send: (value: unknown) => void, socket: any) => void, sections = true) {
   const root = mkdtempSync(join(tmpdir(), 'wcb-appserver-'));
   const path = join(root, 'runtime.sock');
   const sockets = new Set<any>();
@@ -21,7 +22,9 @@ async function fixture(t: any, handle: (value: any, send: (value: unknown) => vo
     const send = (value: unknown) => socket.write(JSON.stringify(value) + '\n');
     createInterface({ input: socket }).on('line', line => {
       const value = JSON.parse(line);
-      if (value.method === 'thread/name/set') response(send, value, {});
+      if (sections && value.method === 'threadSection/list') send({ id: value.id,
+        result: { data: [{ id: 'character-section', name: '阮阮' }], nextCursor: null } });
+      if (sections && value.method === 'thread/section/move') send({ id: value.id, result: {} });
       handle(value, send, socket);
     });
   });
@@ -31,6 +34,123 @@ async function fixture(t: any, handle: (value: any, send: (value: unknown) => vo
 }
 const response = (send: (value: unknown) => void, value: any, result: any) => send({ id: value.id, result });
 const notification = (send: (value: unknown) => void, method: string, params: any) => send({ method, params });
+
+test('native image completion exposes saved-path provenance without retaining inline bitmap data',async t=>{
+ const events:any[]=[];
+ const path=await fixture(t,(value,send)=>{
+  if(value.method==='initialize')response(send,value,{});
+  if(value.method==='thread/start')response(send,value,{thread:{id:'image-thread',ephemeral:true}});
+  if(value.method==='turn/start'){
+   response(send,value,{turn:{id:'image-turn'}});
+   notification(send,'item/completed',{threadId:'image-thread',turnId:'image-turn',item:{type:'imageGeneration',id:'native-image',
+    savedPath:'/generated/image.png',result:'large-base64-bitmap',inputImages:[{path:'/history.jpg',sha256:'abc'}],generationId:'image-1'}});
+   notification(send,'turn/completed',{threadId:'image-thread',turn:{id:'image-turn',status:'completed'}});
+  }
+ });
+ const result=await runAppServerCodex({profile:'consolidation',ephemeral:true,cwd:'/tmp',mode:'plan',prompt:'image',timeoutMs:2000,onEvent:e=>events.push(e)},path);
+ assert.equal(result.error,undefined);
+ const image=events.find(e=>e.item?.type==='image_generation');assert.equal(image.item.savedPath,'/generated/image.png');
+ assert.deepEqual(image.item.inputImages,[{path:'/history.jpg',sha256:'abc'}]);assert.equal(image.item.result,undefined);
+});
+
+function enableNativeSections(t: import('node:test').TestContext) {
+  const previous = process.env.WCB_THREAD_SECTIONS;
+  process.env.WCB_THREAD_SECTIONS = '1';
+  t.after(() => {
+    if (previous === undefined) delete process.env.WCB_THREAD_SECTIONS;
+    else process.env.WCB_THREAD_SECTIONS = previous;
+  });
+}
+
+test('formal character creation, resume and reset use native grouping; temporary and work calls do not', async t => {
+  enableNativeSections(t);
+  for (const [profile, ephemeral, threadId] of [
+    ['companion', false, undefined], ['companion', false, 'existing'], ['companion', false, undefined],
+    ['companion', true, undefined], ['consolidation', true, undefined], ['work', false, undefined],
+  ] as const) {
+    const calls: any[] = [];
+    let disconnected: Promise<unknown> | undefined;
+    const id = threadId ?? 'new-character';
+    const path = await fixture(t, (value, send, socket) => {
+      calls.push(value);
+      if (value.method === 'initialize') { disconnected = once(socket, 'end'); response(send, value, {}); }
+      if (['thread/start', 'thread/resume'].includes(value.method)) response(send, value, { thread: { id, ephemeral } });
+      if (value.method === 'turn/start') {
+        response(send, value, { turn: { id: 'turn' } });
+        notification(send, 'turn/completed', { threadId: id, turn: { id: 'turn', status: 'completed' } });
+      }
+    });
+    const result = await runAppServerCodex({ profile, ephemeral, threadId, cwd: '/tmp', mode: 'plan', prompt: 'offline',
+      conversation: { accountId: 'section-test', peerId: 'owner' }, timeoutMs: 2000 }, path);
+    assert.equal(result.error, undefined);
+    await disconnected;
+    const moves = calls.filter(call => call.method === 'thread/section/move');
+    assert.equal(moves.length, profile === 'companion' && !ephemeral ? 1 : 0);
+    if (moves.length) assert.deepEqual(moves[0].params, { threadId: id, sectionId: 'character-section' });
+    assert.equal(calls.filter(call => call.method === 'turn/start').length, 1);
+    assert.equal(calls.filter(call => call.method === 'thread/start').length, threadId ? 0 : 1);
+  }
+});
+
+test('temporary native grouping failure preserves the original character thread and one reply', async t => {
+  enableNativeSections(t);
+  const calls: string[] = [];
+  let disconnected: Promise<unknown> | undefined;
+  const path = await fixture(t, (value, send, socket) => {
+    calls.push(value.method);
+    if (value.method === 'initialize') { disconnected = once(socket, 'end'); response(send, value, {}); }
+    if (value.method === 'thread/resume') response(send, value, { thread: { id: 'retained', ephemeral: false } });
+    if (value.method === 'threadSection/list') send({ id: value.id, error: { message: 'metadata temporarily unavailable' } });
+    if (value.method === 'turn/start') {
+      response(send, value, { turn: { id: 'turn' } });
+      notification(send, 'turn/completed', { threadId: 'retained', turn: { id: 'turn', status: 'completed' } });
+    }
+  }, false);
+  const result = await runAppServerCodex({ profile: 'companion', threadId: 'retained', cwd: '/tmp', mode: 'plan', prompt: 'offline',
+    conversation: { accountId: 'section-test', peerId: 'owner' }, timeoutMs: 2000 }, path);
+  assert.equal(result.error, undefined); assert.equal(result.threadId, 'retained');
+  await disconnected;
+  assert.equal(calls.filter(method => method === 'turn/start').length, 1);
+  assert.equal(calls.includes('thread/start'), false);
+});
+
+test('an unresponsive section index cannot consume the reply deadline', async t => {
+  let turns = 0;
+  let disconnected: Promise<unknown> | undefined;
+  const path = await fixture(t, (value, send, socket) => {
+    if (value.method === 'initialize') { disconnected = once(socket, 'end'); response(send, value, {}); }
+    if (value.method === 'thread/resume') response(send, value, { thread: { id: 'retained', ephemeral: false } });
+    if (value.method === 'turn/start') {
+      turns++; response(send, value, { turn: { id: 'turn' } });
+      notification(send, 'turn/completed', { threadId: 'retained', turn: { id: 'turn', status: 'completed' } });
+    }
+  }, false);
+  const result = await runAppServerCodex({ profile: 'companion', threadId: 'retained', cwd: '/tmp', mode: 'plan', prompt: 'offline',
+    conversation: { accountId: 'section-test', peerId: 'owner' }, timeoutMs: 3000 }, path);
+  assert.equal(result.error, undefined); assert.equal(result.threadId, 'retained'); assert.equal(turns, 1);
+  await disconnected;
+  assert.ok(result.timing!.elapsedMs < 2500);
+});
+
+test('background output schema reaches the native turn unchanged',async t=>{
+  const schema={type:'object',properties:{review:{type:'null'}},required:['review'],additionalProperties:false};
+  let checked=false;
+  const path=await fixture(t,(value,send)=>{
+    if(value.method==='initialize')response(send,value,{});
+    if(value.method==='thread/start'){
+      assert.equal(value.params.ephemeral,true);response(send,value,{thread:{id:'scene-test'}});
+    }
+    if(value.method==='turn/start'){
+      assert.deepEqual(value.params.outputSchema,schema);checked=true;
+      response(send,value,{turn:{id:'scene-turn'}});
+      notification(send,'item/completed',{threadId:'scene-test',turnId:'scene-turn',item:{type:'agentMessage',text:'{"review":null}',phase:'final_answer'}});
+      notification(send,'turn/completed',{threadId:'scene-test',turn:{id:'scene-turn',status:'completed'}});
+    }
+  });
+  const result=await runAppServerCodex({cwd:'/tmp',mode:'plan',profile:'consolidation',ephemeral:true,
+    model:'gpt-6-luna',reasoningEffort:'low',prompt:'offline',outputSchema:schema,timeoutMs:2000},path);
+  assert.ok(checked);assert.equal(result.error,undefined);assert.equal(result.replyText,'{"review":null}');
+});
 
 test('none reaches turn/start unchanged for new and resumed API-backed turns',async t=>{
   for(const resume of [false,true]) {
@@ -96,11 +216,12 @@ test('native usage counts successive requests once and preserves raw cache facts
 });
 
 test('resuming a named conversation changes only a generic title and never starts another thread',async t=>{
-  for(const name of ['微信 · 阮阮','微信 · 阮阮 · 群聊：钓鱼群']) {
+  for(const name of ['微信 · 阮阮','微信 · 阮阮 · 群聊：钓鱼群','用户自定标题']) {
     const calls:any[]=[];
-    const path=await fixture(t,(value,send)=>{
+    let disconnected: Promise<unknown> | undefined;
+    const path=await fixture(t,(value,send,socket)=>{
       calls.push(value);
-      if(value.method==='initialize')response(send,value,{});
+      if(value.method==='initialize'){disconnected=once(socket,'end');response(send,value,{});}
       if(value.method==='thread/resume')response(send,value,{thread:{id:'same',name}});
       if(value.method==='turn/start') {
         response(send,value,{turn:{id:'turn'}});
@@ -111,21 +232,27 @@ test('resuming a named conversation changes only a generic title and never start
     const result=await runAppServerCodex({profile:'companion',threadId:'same',cwd:'/tmp',mode:'plan',prompt:'你好',timeoutMs:2000,
       conversation:{accountId:'title-test',peerId:'room',roomId:'g@chatroom',label:'钓鱼群'}},path);
     assert.equal(result.threadId,'same');assert.equal(result.error,undefined);
+    await disconnected;
     assert.equal(calls.filter(c=>c.method==='turn/start').length,1);
     assert.equal(calls.some(c=>c.method==='thread/start'),false);
     assert.equal(calls.filter(c=>c.method==='thread/name/set').length,name==='微信 · 阮阮'?1:0);
   }
 });
 
-test('background calls are ephemeral while production conversations keep resumable named threads', async t => {
+test('production replies finish once even when naming never acknowledges, and background threads stay ephemeral', async t => {
   for (const profile of ['consolidation', 'companion', 'work'] as const) {
     for (const ephemeral of [undefined, true]) {
       const calls: any[] = [];
-      const path = await fixture(t, (value, send) => {
+      let disconnected: Promise<unknown> | undefined;
+      const path = await fixture(t, (value, send, socket) => {
         calls.push(value);
-        if (value.method === 'initialize') response(send, value, {});
+        if (value.method === 'initialize') {
+          disconnected=once(socket,'end');
+          response(send, value, {});
+        }
         if (value.method === 'thread/start') response(send, value, { thread: { id: 'policy-thread' } });
         if (value.method === 'turn/start') {
+          assert.ok(!calls.some(c => c.method === 'thread/name/set'));
           response(send, value, { turn: { id: 'policy-turn' } });
           notification(send, 'item/completed', { threadId: 'policy-thread', turnId: 'policy-turn',
             item: { type: 'agentMessage', text: '完成', phase: 'final_answer' } });
@@ -136,6 +263,8 @@ test('background calls are ephemeral while production conversations keep resumab
         conversation: { accountId: 'thread-policy-test', peerId: 'owner' }, timeoutMs: 2000 }, path);
       assert.equal(result.error, undefined);
       assert.equal(result.replyText, '完成');
+      await disconnected;
+      assert.equal(calls.filter(c => c.method === 'turn/start').length,1);
       const expectedEphemeral = ephemeral ?? profile === 'consolidation';
       assert.equal(calls.find(call => call.method === 'thread/start').params.ephemeral, expectedEphemeral);
       const title = calls.find(call => call.method === 'thread/name/set');

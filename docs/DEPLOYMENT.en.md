@@ -6,11 +6,26 @@ This repository deploys a character on the official Linux personal-WeChat client
 
 Follow this order: **host checks → build/offline validation → disabled configuration → desktop login → human scan and identity checks → preparation → activation**. Adapt host paths, interfaces, addresses and resource limits. Credentials and private media are supplied locally; this is not a zero-configuration package.
 
-## V1.2.0: fresh databases and existing installations
+## First installation wizard
+
+For a fresh x86_64 Linux host, install Node.js 22.13 or later, npm, Python 3.11 or later, Git, local Docker Engine with Compose, and systemd with a user session. Run the wizard as the deployment user with sudo available. Use stable paths without whitespace or shell metacharacters.
+
+```bash
+node scripts/setup-linux.mjs doctor
+node scripts/setup-linux.mjs
+```
+
+The wizard can install a project-local Codex CLI and defaults to the signed-in Codex backend. DeepSeek prefills its official endpoint and `deepseek-flash`. Gemini prefills `gemini-3.8-flash` and needs a Responses-compatible gateway URL and key. Custom providers take an HTTPS Responses base URL, model ID and key. Advanced settings can override the defaults. API presets handle reply generation, while Codex handles participation decisions, review, repair and heartbeat. Credentials are saved in the deployment user's private directory.
+
+The wizard verifies model replies and a synthetic tool call in temporary conversations before starting the desktop. Follow its instructions to sign in to WeChat, verify the owner conversation and activate. Run the same command to resume after signing in. Existing instances can follow the manual upgrade procedure below.
+
+Send a normal WeChat message after activation, then use `node scripts/setup-linux.mjs status` to check service status and outgoing receipts. Use `node scripts/setup-linux.mjs model` to validate and apply a different model after ongoing jobs and sends finish.
+
+## V1.2.1: fresh databases and existing installations
 
 The repository ships schema/migration/initialization code only. SQLite/SQLCipher files, WAL/SHM, account bindings, conversations, relationship values and vectors are excluded. Modules create local databases when first used. Initial fictional life values come from code, not a deployed instance. See [database architecture](DATABASE.en.md).
 
-Back up private runtime data before upgrading. A source update must not clear databases, reset intake cursors or repeat first-time activation. Software version 1.2.0 preserves the V2 persona core.
+Back up private runtime data before upgrading. A source update must not clear databases, reset intake cursors or repeat first-time activation. Software version 1.2.1 preserves the V2 persona core.
 
 ## 1. Dependencies and host checks
 
@@ -278,7 +293,7 @@ Before updates, back up, build and validate offline, then wait for in-flight tas
 ## Copyable AI deployment prompt
 
 ```text
-Deploy V1.2.0 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
+Deploy V1.2.1 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
 1. Detect an existing installation and inspect runtimes, disk, memory, ports and Docker networks. Initialize fresh private data for a new install, or back up an existing one. Scope changes to this project.
 2. List the WeChat login, owner binding, model endpoint and optional services I need. Give me the local credential filenames and permissions so I can enter secrets on the host. Configure M0–M3 from the role example and report the effective provider, model, effort and transport.
 3. Install dependencies, build the desktop and run offline checks against temporary data. Configure persona V2, data paths, subnet, systemd and manual takeover. Start the login desktop and give me the local access URL.

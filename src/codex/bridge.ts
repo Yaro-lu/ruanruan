@@ -33,6 +33,7 @@ export interface CodexRunOptions {
   isSuperseded?: (acceptedIds: readonly string[]) => boolean;
   conversation?: { label?:string; person?: PersonContext; roomId?:string; accountId: string; peerId: string; messageIds?: string[]; after?: number };
   prompt: string;
+  outputSchema?: Record<string, unknown>;
   cwd: string;
   threadId?: string;
   // One-shot background calls and evaluation runs do not need stored threads.

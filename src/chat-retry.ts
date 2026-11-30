@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { isRepeatedFarewell } from './utils/chat-reply.js';
 import { CHARACTER_CONFIG } from './companion-profile.js';
 import { withFishingRoom } from './fishing.js';
-import {retainReviewedContext,retainSupersededContext} from './thread-continuity.js';
+import {retainDeliveryContext,retainReviewedContext,retainSupersededContext} from './thread-continuity.js';
 import { runReplyDecision, activeConversationDecision, type ReplyDecisionRunner } from './reply-decision.js';
 import { CHARACTER_TURN_TIMEOUT_MS } from './constants.js';
 
@@ -135,13 +135,18 @@ async function runReviewedTurn(options: CodexRunOptions, session: Session,
     persist();return checked;
   }
   if(checked.characterReview?.status==='approved'&&checked.characterReview.stateReconciled
-    &&!checked.error&&checked.replyText===result.replyText&&retainReviewedContext(session,checked)) {
+    &&!checked.error&&(checked.replyText===result.replyText||checked.characterReview.removedWechatExpressions?.length)
+    &&retainReviewedContext(session,checked)) {
     persist();
   } else if (checked.characterReview && (checked.characterReview.status !== 'approved' || checked.characterReview.stateReconciled)) {
     // Native history contains unapproved speech or bookkeeping. Resume from
     // delivered messages and committed state rather than reusing that draft.
     session.threadId = undefined; session.developerInstructionsHash = undefined;
     session.rotateBeforeNext = false; persist();
+  }
+  if (checked.characterReview?.removedWechatExpressions?.length && !checked.replyText) {
+    retainDeliveryContext(session, []);
+    persist();
   }
   if (!checked.error && checked.characterUpdate?.social?.mode === 'quiet') {
     // The reviewer approved the actual quiet choice, not an empty/error answer.

@@ -164,7 +164,11 @@ export function selectedLifeExperience(raw: string, choices: LifeChoice[], goalI
         summary:winner.outcome, feeling:winner.feeling ?? winner.outcome, moodDelta:winner.moodDelta ?? 0, participants:winner.participants ?? ['self'],
         goalId:winner.goalId, step:winner.step, learning:winner.learning, shareThought:winner.shareThought, followUp } }),true,goalIds,threadIds);
   }
-  return { proposal, pauseThread, selection:{ selected, scores, weightedScore:weighted(selected)/100 } };
+  // An incidental observation belongs to the moment, even if "continue" wins.
+  // The host supplies the fact itself. The optional text is her own impression.
+  const feeling: string = typeof value.notice?.feeling === 'string' ? value.notice.feeling.trim() : '';
+  const notice = value.notice?.noticed === true ? { feeling: feeling && feeling.length <= 80 ? feeling : undefined } : undefined;
+  return { proposal, pauseThread, notice, selection:{ selected, scores, weightedScore:weighted(selected)/100 } };
 }
 export function selectedLifeChoice(raw:string,choices:LifeChoice[]) {
   const value=JSON.parse(raw.trim().replace(/^```(?:json)?\s*/u,'').replace(/\s*```$/u,''));

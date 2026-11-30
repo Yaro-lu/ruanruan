@@ -3,7 +3,7 @@ import { mkdirSync, openSync, closeSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import * as sqliteVec from 'sqlite-vec';
-import { createEmbedder, embeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE, type EmbeddingConfig, embeddingErrorCode } from './embeddings.js';
+import { createEmbedder, memoryEmbeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE, type EmbeddingConfig, embeddingErrorCode } from './embeddings.js';
 import { rankMemories, redactForgotten } from './memory-recall.js';
 import { memorySearchTerms as lexicalTerms, memoryFtsQuery } from './memory-tokenizer.js';
 import type { ForgottenFact } from './memory-facts.js';
@@ -280,10 +280,11 @@ export function createSemanticMemory(directory: string, scope: string) {
   async function index(config: EmbeddingConfig, signal?: AbortSignal, limit = 32) {
     maintenance();
     const profile = embeddingProfile(config);
+    const batchSize = Math.min(config.indexBatchSize ?? 64, Math.max(1, Math.trunc(limit)));
     const pending = use(db => {
       const table = ensureProfile(db, profile);
       return db.prepare(`SELECT rowid,id,hash,text FROM documents
-        WHERE rowid NOT IN (SELECT rowid FROM ${table}) ORDER BY rowid LIMIT ?`).all(Math.min(64, Math.max(1, Math.trunc(limit))));
+        WHERE rowid NOT IN (SELECT rowid FROM ${table}) ORDER BY rowid LIMIT ?`).all(batchSize);
     });
     if (!pending.length) return { indexed: 0, tokens: 0 };
     const client = createEmbedder(config);
@@ -323,7 +324,7 @@ export function createSemanticMemory(directory: string, scope: string) {
     validate?: (docs: MemoryDocument[]) => MemoryDocument[] } = {}) {
     const started = performance.now();
     const timing = { localMs: 0, embeddingMs: 0, vectorMs: 0, validationMs: 0 };
-    const config = options.config ?? embeddingConfig();
+    const config = options.config ?? memoryEmbeddingConfig();
     const profile = config ? embeddingProfile(config) : LEGACY_EMBEDDING_PROFILE;
     const count = read(db => db.prepare('SELECT 1 FROM embedding_profiles WHERE id=?').get(profile.id)
       ? Number(db.prepare(`SELECT COUNT(*) AS n FROM ${vectorTable(profile)}`).get()!.n) : 0, 0);
@@ -390,7 +391,7 @@ export function createSemanticMemory(directory: string, scope: string) {
       elapsedMs: performance.now() - started, indexed: count, profileId: profile.id, lexicalCandidates: documents.length };
   }
   function stats(config?: EmbeddingConfig) {
-    const configured = config ?? embeddingConfig();
+    const configured = config ?? memoryEmbeddingConfig();
     const profile = configured ? embeddingProfile(configured) : LEGACY_EMBEDDING_PROFILE;
     const empty = { documents: 0, indexed: 0, profileId: profile.id, profiles: [] as { id: string; indexed: number }[],
       usage: [] as { kind: string; tokens: number; calls: number }[] };

@@ -42,7 +42,7 @@ def classify(items,geometry,account_name):
     if not 240<=w<=600 or not 280<=h<=750:return {'stage':'unknown'}
     if re.search(r'扫码|扫描二维码|Scan.{0,20}(QR|code)|QRcode',text,re.I):return {'stage':'qr'}
     if re.search(r'手机.{0,12}(确认|登录)|在手机上|Confirm.{0,15}(phone|mobile)',text,re.I):return {'stage':'phone'}
-    buttons=[(cx,cy) for _,t,cx,cy in inside if t.lower() in ('登录','登入','login') and cy>y+h*.55]
+    buttons=[(cx,cy) for _,t,cx,cy in inside if t.lower() in ('登录','登入','进入微信','login') and cy>y+h*.55]
     if account_name and any(t==account_name for _,t,_,_ in inside) and len(buttons)==1:
         return {'stage':'login','point':buttons[0]}
     return {'stage':'unknown'}

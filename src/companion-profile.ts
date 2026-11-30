@@ -7,7 +7,7 @@ export const CHARACTER_PERSPECTIVE_CONTRACT = readGenerationSection(['核心任�
 export const CHARACTER_VOICE_CONTRACT = readGenerationSection(['微信语感与群聊', '表达方式']);
 export const CHARACTER_SCENE_CONTRACT = readGenerationSection(['记忆、媒体与工具', '生活与画面']);
 export function characterDialogueInput(text: string, supplement = false, groupSpeaker?:{actorId:string;actorName:string}) {
-  if(groupSpeaker)return `【${supplement?'群里刚补充的消息':'本轮关注的群消息'}】\n${JSON.stringify({speaker:groupSpeaker.actorName,speakerId:groupSpeaker.actorId,text})}\n这是群里的公开发言，不默认对阮阮说。先结合公开上下文、提及和引用判断在与谁接话；若在接别人的话，不替被问的人回答，也不解释自己做不到。确有自己的话才插话，不确定或没有想说的就按协议quiet。`;
+  if(groupSpeaker)return `【${supplement?'群里刚补充的消息':'本轮关注的群消息'}】\n${JSON.stringify({speaker:groupSpeaker.actorName,speakerId:groupSpeaker.actorId,text})}\n这是群里的公开发言，不默认对阮阮说。结合公开上下文、提及和引用判断在与谁接话；若在接别人的话，不替被问的人回答。公开闲聊有感兴趣的细节就顺口接一句。看到有人分享兴致或近况时，就聊那件事；等对方求主意时再给建议。没有想说的就按协议quiet。`;
   return `【${supplement ? '对方刚补充的台词，与本轮一起接续' : '本轮待接续的对话'}】\n${JSON.stringify({ speaker: '对方', text })}\n按本轮生成提示词接续下一轮微信台词，并沿用内部接续协议。`;
 }
 

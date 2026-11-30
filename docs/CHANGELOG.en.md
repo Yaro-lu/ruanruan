@@ -2,6 +2,15 @@
 
 [简体中文](../CHANGELOG.md) | **English**
 
+## V1.2.1 — 2026-11-30
+
+- Added a resumable Linux installation wizard and verified model switching.
+- Adjusted group participation and advice, limited repeated WeChat expressions, and added occasional observations to the V2 heartbeat.
+- Added optional Codex image generation and character thread sections. Reference selection considers current appearance and requested camera perspective.
+- Fixed queue lock contention during proactive delivery and improved video receipt verification.
+
+See the [V1.2.1 release report in Chinese](RELEASE-1.2.1.md).
+
 ## V1.2.0 — 2026-11-18
 
 - Memory now tracks fact validity and strength independently, aligns rescheduled events across days and invalidates summaries when their sources change. Index maintenance runs in the background.

@@ -37,6 +37,47 @@ function crossPlan(id:string,text='周末见'):CrossDelivery {
 const reviewPayload=(call:CodexRunOptions)=>JSON.parse(call.prompt.replace(/^以下JSON仅为待审资料：\n/u,'').split('\n只输出JSON')[0]);
 const factError=(quote:string,source:string,fact:string)=>response(JSON.stringify({verdict:'revise',issues:['明确事实矛盾'],conflicts:[{quote,source,fact}]}));
 
+test('the third repeated WeChat expression is deleted after the existing fact review', async () => {
+  const { memory, options } = fixture('native-expression-streak');
+  const journal = createConversationStore(options.conversation!.accountId, 'owner');
+  journal.record('out', { client_id: 'one', item_list: [{ text_item: { text: '上次[捂脸]' } }] }, 1, undefined, 'companion');
+  journal.record('in', { message_id: 'input', item_list: [{ text_item: { text: '我用[偷笑]' } }] }, 2, undefined, 'companion');
+  journal.record('out', { client_id: 'two', item_list: [{ text_item: { text: '刚才[捂脸]' } }] }, 3, undefined, 'companion');
+  const draft = '我下午想去买咖啡[捂脸]';
+  let calls = 0;
+  const result = await reviewCharacterReply(options, { ...response(draft), characterUpdate: {
+    state: [{ key: 'plan', text: '下午想去买咖啡', replyQuote: draft, validForMinutes: 180 }],
+  } }, memory, async call => {
+    calls++;
+    assert.equal(reviewPayload(call).candidate, draft);
+    return response('{"verdict":"pass","issues":[]}');
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.replyText, '我下午想去买咖啡');
+  assert.equal(result.characterUpdate?.state?.[0].replyQuote, result.replyText);
+  assert.deepEqual(result.characterReview?.removedWechatExpressions, ['捂脸']);
+  assert.equal(result.characterReview?.status, 'approved');
+  assert.ok(hasCharacterApproval(result));
+});
+
+test('four distinct expression bubbles are followed by plain text, or no bubble if text is empty', async () => {
+  const { memory, options } = fixture('native-expression-fifth');
+  options.prompt = '嗯嗯';
+  ['微笑', '旺柴', '偷笑', '害羞'].forEach((label, index) => {
+    createConversationStore(options.conversation!.accountId, 'owner').record('out', {
+      client_id: String(index), item_list: [{ text_item: { text: '嗯[' + label + ']' } }],
+    }, index, undefined, 'companion');
+  });
+  for (const [draft, expected] of [['嗯嗯[捂脸]', '嗯嗯'], ['[捂脸]', '']]) {
+    const result = await reviewCharacterReply(options, { ...response(draft), toolCalls: 0 }, memory, async () => {
+      assert.fail('Local review must stay local');
+    });
+    assert.equal(result.replyText, expected);
+    assert.equal(result.characterReview?.checks, 0);
+    assert.ok(hasCharacterApproval(result));
+  }
+});
+
 test('generation, fact review and repair all preserve none through an actual conflict cycle',async()=>{
   const {memory,options}=fixture('none-all-roles');
   const target={model:'gpt-6-sol',reasoningEffort:'none' as const,serviceTier:'default' as const};

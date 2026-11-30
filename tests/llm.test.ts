@@ -8,7 +8,7 @@ import type { Session } from '../src/session.js';
 
 const root = mkdtempSync(join(tmpdir(), 'wechat-llm-switch-'));
 process.env.WCB_DATA_DIR = root;
-const { readLlmConfiguration, withChatLlm, llmRuntimeRegistration } = await import('../src/llm.js');
+const { readLlmConfiguration, selectedChatLlm, withChatLlm, llmRuntimeRegistration } = await import('../src/llm.js');
 const { conversationOptions } = await import('../src/companion-profile.js');
 const { runConversationTurn } = await import('../src/chat-retry.js');
 const { createMemoryStore } = await import('../src/memory.js');
@@ -93,6 +93,27 @@ test('unknown providers and embedded credentials fail explicitly instead of sile
   assert.throws(() => readLlmConfiguration(root), /credentials/);
   save();
   assert.ok(!readFileSync(configPath, 'utf8').includes('synthetic-provider-credential'));
+});
+
+test('generation provider override leaves review, repair and background on the active provider', () => {
+  writeFileSync(configPath, JSON.stringify({ active: 'openai', scope: 'character', generationProvider: 'deepseek', providers: {
+    ...config.providers,
+    openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-6-sol', reasoningEffort: 'low', useRoleModels: true },
+  } }));
+  const oldRole = { model: 'gpt-6-luna', reasoningEffort: 'none', serviceTier: 'fast' } as const;
+  const options = { ...base, model: 'deepseek-flash', reasoningEffort: 'none', serviceTier: 'default',
+    reviewTarget: oldRole, repairTarget: oldRole } as const;
+  const selected = withChatLlm(options);
+  assert.equal(selected.modelProvider, 'wcb_deepseek');
+  assert.equal(selected.reasoningEffort, 'none');
+  assert.equal(selected.threadConfig?.model_reasoning_summary, 'none');
+  for (const role of ['reviewTarget', 'repairTarget'] as const) {
+    assert.deepEqual(selected[role], { ...oldRole, llmProvider: 'openai', modelProvider: 'wcb_openai' });
+  }
+  assert.equal(selectedChatLlm().id, 'openai');
+  assert.equal(selectedChatLlm(root, 'generation').id, 'deepseek');
+  assert.equal(withChatLlm({ ...base, profile: 'consolidation' }).llmProvider, 'openai');
+  assert.deepEqual(withChatLlm(selected), selected);
 });
 
 test('character-wide API keeps each role model and pins review, repair and memory without changing server work', async () => {

@@ -7,7 +7,7 @@ import type { ChannelCallbacks, SendMediaOptions, WechatChannel, WechatSender } 
 import { SendRejected, SendSuperseded, type SendAcknowledgement } from '../wechat/receipt.js';
 import { MessageItemType, MessageState, MessageType } from '../wechat/types.js';
 import { loadDesktopConfig, requireDesktopEnabled, type DesktopConfig } from './config.js';
-import { createDesktopStore, type DesktopDelivery } from './store.js';
+import { createDesktopStore, type DesktopDelivery, type DesktopQueueStatusReader } from './store.js';
 import { createRoomStore } from './room-context.js';
 import { deploymentHeld } from './deployment-hold.js';
 import { databaseSourceId } from './database-proof.js';
@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path';
 import {readSleepStatus} from '../sleep-policy.js';
 
 export function createDesktopSender(config: DesktopConfig, options: {
-  beforeSend?: () => void;
+  beforeSend?: (readQueue?: DesktopQueueStatusReader) => void;
   store?: ReturnType<typeof createDesktopStore>; journalDirectory?: string; journalAccountId?: string; pollMs?: number; receiptTimeoutMs?: number; mention?: {username:string;name:string}|null; participantId?:string;
 } = {}): WechatSender {
   const store = options.store ?? createDesktopStore(config);
@@ -23,7 +23,10 @@ export function createDesktopSender(config: DesktopConfig, options: {
   async function send(peerId: string, token: string, kind: 'text' | 'image' | 'video', value: string,
     clientId = `wcc-${randomUUID()}`, beforeSend?: () => void, mentionOnly = false): Promise<SendAcknowledgement> {
     options.beforeSend?.();
-    const guard=()=>{options.beforeSend?.();beforeSend?.();};
+    const guard = (readQueue: DesktopQueueStatusReader) => {
+      options.beforeSend?.(readQueue);
+      beforeSend?.();
+    };
     const current = context.getStore() ?? { profile: 'control' as const };
     const task = store.enqueue({ peerId, clientId, kind, context: token, thread:current.thread, profile:current.profile, mention:options.mention,
       ...(kind === 'text' ? { text: value, mentionOnly } : { file: value }) });

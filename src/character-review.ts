@@ -1,5 +1,5 @@
 import { withoutFishingState } from './fishing.js';
-import { loadReviewInstructions, DEFAULT_PROMPT_DIRECTORY } from './persona.js';
+import { CHAT_BREAK, loadReviewInstructions, DEFAULT_PROMPT_DIRECTORY } from './persona.js';
 import { createHash } from 'node:crypto';
 import { runCodex, type CodexRunOptions, type CodexRunResult } from './codex/bridge.js';
 import { CHARACTER_CONFIG } from './companion-profile.js';
@@ -13,7 +13,8 @@ import { resolveCharacterMedia } from './character-media.js';
 import { validSocialDecision, socialIncidentId, type SocialDecision } from './character-metrics.js';
 import {describeMedia} from './media-catalog.js';
 import {sumReportedUsage,tokenUsage,type TokenUsage,type UsageDetails} from './usage.js';
-import { hasUnicodeEmoji } from './wechat/expression.js';
+import { hasUnicodeEmoji, hasWechatExpression, limitWechatExpressions, stripWechatExpressions } from './wechat/expression.js';
+import { planChatReply } from './utils/chat-reply.js';
 import { redactedRecall } from './memory-evidence.js';
 import { FACT_REVIEW_PROTOCOL, factualDecision } from './fact-review.js';
 import {compactReviewContext,reviewLifeEvidence} from './review-evidence.js';
@@ -43,6 +44,7 @@ export interface CharacterReview {
   originalEvidenceBytes?:number;
   transport?:'api'|'codex'|'local';
   skipReason?:'simple_social_exchange';
+  removedWechatExpressions?: string[];
 }
 export const CHARACTER_REVIEW_RULES = loadReviewInstructions(DEFAULT_PROMPT_DIRECTORY);
 export const needsCharacterReview = (options?: Pick<CodexRunOptions, 'profile' | 'personaContext'>) =>
@@ -156,6 +158,33 @@ function reconcileUpdate(candidate: CodexRunResult, reviewed: ReviewedUpdate, us
   return { ...candidate, characterUpdate: update };
 }
 
+function limitReplyExpressions(candidate: CodexRunResult, journal: ReturnType<typeof createConversationStore> | undefined,
+  report: CharacterReview): CodexRunResult {
+  if (!journal || !hasWechatExpression(candidate.replyText)) return candidate;
+  const bubbles = planChatReply(candidate.replyText, true).messages;
+  const { texts, removed } = limitWechatExpressions(bubbles, journal.recentOutgoingTexts(4, 'companion'));
+  if (!removed.size) return candidate;
+  report.removedWechatExpressions = [...removed];
+  const replyText = texts.join(`\n${CHAT_BREAK}\n`);
+  const update = candidate.characterUpdate;
+  if (!update) return { ...candidate, replyText };
+
+  function preserveQuote<T extends { replyQuote?: string }>(entry: T): T {
+    const quote = entry.replyQuote;
+    if (!quote || replyText.includes(quote) || !candidate.replyText.includes(quote)) return entry;
+    const visibleQuote = stripWechatExpressions(quote, removed).trim();
+    return visibleQuote && replyText.includes(visibleQuote) ? { ...entry, replyQuote: visibleQuote } : entry;
+  }
+  const characterUpdate = { ...update,
+    ...(update.state && { state: update.state.map(preserveQuote) }),
+    ...(update.stance && { stance: preserveQuote(update.stance) }),
+    ...(update.relationship && { relationship: update.relationship.map(preserveQuote) }),
+    ...(update.social && { social: preserveQuote(update.social) }),
+  };
+  if (JSON.stringify(characterUpdate) !== JSON.stringify(update)) report.stateReconciled = true;
+  return { ...candidate, replyText, characterUpdate };
+}
+
 // Independent, tool-free checks happen before any candidate becomes deliverable.
 // Repairs never replay the original tools and are checked again before release.
 export async function reviewCharacterReply(options: CodexRunOptions, draft: CodexRunResult,
@@ -177,12 +206,13 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
       .filter(row => row.direction === 'in' && row.profile === 'companion') ?? [];
     if (canSkipFactReview(options, draft, inputs.length ? inputs.map(row => row.text) : [options.prompt])
       && !forbiddenEmoji(draft) && !options.isSuperseded?.(draft.acceptedInputIds ?? [])) {
+      const approved = limitReplyExpressions(draft, journal, report);
       report.status = 'approved'; report.model = 'local-simple-reply'; report.transport = 'local';
-      report.skipReason = 'simple_social_exchange'; report.approvedReplyHash = hash(draft.replyText);
-      if (draft.characterUpdate) report.approvedDecisionHash = hash(JSON.stringify(draft.characterUpdate));
-      report.stateReconciled = JSON.stringify(draft.characterUpdate) !== JSON.stringify(originalUpdate);
+      report.skipReason = 'simple_social_exchange'; report.approvedReplyHash = hash(approved.replyText);
+      if (approved.characterUpdate) report.approvedDecisionHash = hash(JSON.stringify(approved.characterUpdate));
+      report.stateReconciled = JSON.stringify(approved.characterUpdate) !== JSON.stringify(originalUpdate);
       report.elapsedMs = Date.now() - started; emit('approved');
-      return {...draft, characterReview: report,
+      return {...approved, characterReview: report,
         timing: {...draft.timing, elapsedMs: (draft.timing?.elapsedMs ?? 0) + report.elapsedMs}};
     }
     const facts = options.turnFacts;
@@ -378,6 +408,7 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
       || JSON.stringify(originalUpdate) !== JSON.stringify(draft.characterUpdate)) report.stateReconciled = true;
     approved = reconcileCrossDeliveries(reconciled,checked.corrections);
     if(JSON.stringify(approved.crossDeliveries)!==JSON.stringify(draft.crossDeliveries))report.stateReconciled=true;
+    approved = limitReplyExpressions(approved, journal, report);
     report.approvedReplyHash = hash(approved.replyText);
     if (approved.characterUpdate) report.approvedDecisionHash = hash(JSON.stringify(approved.characterUpdate));
     if(approved.crossDeliveries?.length)report.approvedCrossDeliveryHash=hash(JSON.stringify(approved.crossDeliveries));

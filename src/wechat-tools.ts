@@ -1,10 +1,11 @@
 import type {PersonContext} from './wechat/channel.js';
+import {DATA_DIR} from './constants.js';
 import {loadDesktopConfig} from './desktop/config.js';
 import {viewRoomMedia} from './desktop/media-view.js';
 import {createRoomStore,type RoomSnapshot} from './desktop/room-context.js';
 import {createIdentityStore} from './identity.js';
 import { randomUUID } from 'node:crypto';
-import { imageGenerationConfig, imageGenerationAvailable, pendingImageContext, type ImageProposal } from './generated-images.js';
+import { imageGenerationConfig, imageGenerationAvailable, prepareImageReferences, pendingImageContext, type ImageProposal } from './generated-images.js';
 import { createMemoryStore } from './memory.js';
 import { rankMemories, redactForgotten } from './memory-recall.js';
 import { createConversationStore, isLongTermMemorySource } from './conversation.js';
@@ -14,13 +15,15 @@ import { join } from 'node:path';
 import { searchSceneReferences, describeSceneReference } from './scene-references.js';
 import { createHash } from 'node:crypto';
 import { createMemeClient, memeConfig, MEME_TOOL_SPEC } from './memecub.js';
-import { embeddingConfig } from './embeddings.js';
+import { memoryEmbeddingConfig } from './embeddings.js';
 import type { RecognizedMedia } from './media-recognition.js';
 import { createFishingTools } from './fishing.js';
 import {createCrossConversation} from './cross-conversation.js';
 import {createCrossDeliveryPlans} from './cross-delivery.js';
 import type {MemoryScope} from './memory-fact-store.js';
 import { createRecallEvidence } from './memory-evidence.js';
+import { IMAGE_CAMERA_MODES, IMAGE_CAPTURE_MOMENTS } from './image-composition.js';
+import {appearanceSources} from './character-appearance.js';
 
 export const WECHAT_TOOL_SPECS = [
   { type: 'function', name: 'memory_recall', description: '按人物和主题检索事实、交流及实际微信原话。群聊查本群，私聊可接续双方参与过的公开群话题；需要某个群的前文可填room名称。按主体、陈述者、有效时间、计划/转述和来源判断，不按最新日期直接覆盖。',
@@ -30,6 +33,8 @@ export const WECHAT_TOOL_SPECS = [
       selection: {type:'string',enum:['match','random'],description:'具体场景用match，随便分享或换一个用random；query保留想要的主题，无主题可为空。随机推荐已由工具打散，recommendedAssetId可以直接采用。'},
       allowGeneration: {type:'boolean',description:'确实愿意分享且没有合适素材时，申请后台生成一张角色生活照片'},
       scene: {type:'string',description:'没有素材时使用的画面描述：当前地点、衣服、动作、表情；普通非露骨日常，不编造拍摄凭证'},
+      captureMoment: {type:'string',enum:[...IMAGE_CAPTURE_MOMENTS],description:'生成画面的时间语境：now表示角色此刻随手拍给对方，recreated表示重现旧事或设想画面；省略按now处理，不代表现实拍摄凭证'},
+      cameraMode: {type:'string',enum:[...IMAGE_CAMERA_MODES],description:'按用户要求和现场选择拍法：auto按场景判断，selfie手持前置自拍，mirror_selfie镜面自拍，rear_camera本人后置镜头拍环境或物品，timer手机放稳定时拍，other_person他人代拍。现拍人物优先自拍；镜面、支撑位置或代拍情境在scene交代，不凭参考图的第三方构图虚构摄影者；尊重用户明确指定的视角'},
       caption: {type:'string',description:'图片稍后发送时附带的简短人物配文'},
       sceneReferenceId: {type:'string',description:'使用返回的店景参考编号合成人物图；不填写时按画面地点、区域和时段匹配。参考图只约束背景，不直接当作人物照片发送'},
       replayAssetId: { type: 'string', description: '用户明确要重复发送的旧素材编号；再来一张、换一张不算重发' } }, required: ['query'], additionalProperties: false } },
@@ -207,7 +212,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
         const memory = createMemoryStore(accountId, options.memoryRoot,options.person);
         const state = memory.load();
         const forgotten = state.forgotten ?? [];
-        const config = embeddingConfig(options.directory);
+        const config = memoryEmbeddingConfig(options.directory);
         let semantic;
         try { semantic = await memory.semantic(peerId, options.after, options.directory).search(args.query, { config, signal: options.signal, force: true }); }
         catch { semantic = { status: 'lexical_fallback', hits: [] }; }
@@ -233,6 +238,8 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
         if (args.kind !== undefined && !['image', 'video'].includes(args.kind)) throw new Error('不支持的素材类型');
         if (args.selection !== undefined && !['match','random'].includes(args.selection)) throw new Error('不支持的素材选择方式');
         if (args.sceneReferenceId !== undefined && (typeof args.sceneReferenceId !== 'string' || !/^rr_scene_[a-z0-9_]+$/u.test(args.sceneReferenceId))) throw new Error('场景参考编号无效');
+        if (args.captureMoment !== undefined && !IMAGE_CAPTURE_MOMENTS.includes(args.captureMoment)) throw new Error('拍摄时间语境无效');
+        if (args.cameraMode !== undefined && !IMAGE_CAMERA_MODES.includes(args.cameraMode)) throw new Error('拍摄视角无效');
         if (args.replayAssetId !== undefined && (typeof args.replayAssetId !== 'string'
           || !/^rr_(?:image|video)_\d+$/.test(args.replayAssetId)
           || !/重发|再发.{0,12}(?:遍|次|刚才|上次|那张|那段|同一)|(?:刚才|上次|那张|那段|同一).{0,12}(?:再|发)|原图|原视频/u.test(options.currentUser ?? ''))) {
@@ -253,9 +260,16 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
           if(!imageGenerationAvailable(imageConfig,options.directory))return {status:'generation_unavailable',instruction:'这次不能添加新画面，不承诺马上发图，可继续当前聊天。'};
           if(typeof args.scene!=='string'||!args.scene.trim()||args.scene.length>600
             ||typeof args.caption!=='string'||args.caption.length>120)throw Error('生成图片需要简短场景与配文');
+          try{await prepareImageReferences(options.mediaRoot??MEDIA_ROOT,{accountId,directory:options.directory});}
+          catch{return {status:'generation_unavailable',instruction:'历史人物照片参考当前不可用，不承诺发图；可以继续当前聊天。'};}
           const request={id:randomUUID(),query:args.query,scene:args.scene,caption:args.caption,
+            captureMoment:args.captureMoment??'now',cameraMode:args.cameraMode??'auto',
             ...(reference ? { sceneReferenceId: reference.reference_id } : {})};imageRequests.push(request);
+          const appearanceMemory=request.captureMoment==='recreated'?[]:appearanceSources({accountId,peerId,directory:options.directory??DATA_DIR,
+            memoryRoot:options.memoryRoot,person:options.person}).slice(0,8);
           return {status:'generation_proposed',requestId:request.id,scene:request.scene,
+            ...(appearanceMemory.length?{appearanceMemory,appearanceInstruction:'现拍按记忆中已生效的本人发色和发型接续，计划与别人造型不算变化；后台会重新读取记忆并选择匹配参考，不因旧照或默认设定回退。'}:{}),
+            captureMoment:request.captureMoment,cameraMode:request.cameraMode,
             ...(reference ? { sceneReference: describeSceneReference(reference) } : {}),
             instruction:'尚未生成或发送。若决定要这张，在本轮状态写imageRequestId。文字可继续聊天，图片后台完成后另发；不得声称已拍摄或已送达。本轮至多一个媒体。'};
         }

@@ -19,11 +19,19 @@ const { appendFileSync } = require('node:fs');
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 const status = type => send({ method: 'thread/status/changed', params: { threadId: 'temporary', status: { type } } });
 let archived = false;
+let section;
 const retired = { id: '${retired}', name: '微信 · 阮阮', cwd: ${JSON.stringify(join(root, 'chat-workspace'))}, ephemeral: false, status: { type: 'idle' } };
 createInterface({ input: process.stdin }).on('line', line => {
   const value = JSON.parse(line), p = value.params || {};
   const reply = result => send({ id: value.id, result });
   if (value.method === 'initialize') reply({});
+  if (value.method === 'threadSection/list') reply({ data: section ? [section] : [], nextCursor: null });
+  if (value.method === 'threadSection/create') {
+    section = { id: 'server-section', name: p.name };
+    appendFileSync(${JSON.stringify(join(root,'section-creates.jsonl'))},JSON.stringify(section)+'\\n');
+    reply({ section });
+  }
+  if (value.method === 'thread/section/move') reply({});
   if (value.method === 'thread/read') reply({ thread: retired });
   if (value.method === 'thread/list') reply({ data: p.archived && archived ? [retired] : [], nextCursor: null });
   if (value.method === 'thread/archive') { archived = true; reply({}); }
@@ -90,6 +98,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   assert.equal((await second('thread/resume', { threadId: 'temporary' })).thread.status.type, 'idle');
   await second('turn/start', { threadId: 'temporary' });
   const third = client();
+  const created = await Promise.all([second, third].map(rpc => rpc('threadSection/create', { name: '阮阮' })));
+  assert.deepEqual(created.map(value => value.section.id), ['server-section', 'server-section']);
+  assert.equal(readFileSync(join(root, 'section-creates.jsonl'), 'utf8').trim().split('\n').length, 1);
+  assert.equal((await third('threadSection/list')).data[0].name, '阮阮');
+  await third('thread/section/move', { threadId: 'persistent', sectionId: 'server-section' });
   assert.equal((await third('thread/resume', { threadId: 'temporary' })).thread.status.type, 'active');
   await second('turn/interrupt', { threadId: 'temporary', turnId: 'turn' });
   assert.equal((await third('thread/resume', { threadId: 'temporary' })).thread.status.type, 'idle');

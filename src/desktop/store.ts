@@ -13,6 +13,7 @@ import {observeDesktopPerson} from './identity.js';
 import {manualControlState} from './manual-control.js';
 
 type Kind = 'text' | 'image' | 'video';
+export type DesktopQueueStatusReader = () => ReturnType<ReturnType<typeof createDesktopStore>['status']>;
 export type DeliveryStatus = 'queued' | 'claimed' | 'ready' | 'sent' | 'rejected' | 'uncertain' | 'cancelled';
 export interface DesktopDelivery {
   id: string; accountId: string; peerId: string; uiLabel: string; clientId: string;
@@ -22,7 +23,7 @@ export interface DesktopDelivery {
   status: DeliveryStatus; leaseId?: string; leaseUntil?: number;
   evidence?: { screenshotPath?: string; observedAt: number; database?: DatabaseMessageProof }; error?: string;
   cancelCause?: 'superseded';
-  imageReceiptDeferredAt?: number;
+  mediaReceiptDeferredAt?: number;
   queuedAt?: number;
 }
 export interface VisibleIncoming {
@@ -37,7 +38,7 @@ export interface VisibleReceipt {
   id: string; leaseId: string; status: 'sent' | 'rejected' | 'uncertain';
   uiLabel: string; screenshotPath?: string; observedText?: string;
   attachmentVisible?: boolean; error?: string;
-  receiptIssue?: 'image-unmatched';
+  receiptIssue?: 'image-unmatched' | 'video-unmatched';
   database?: DatabaseMessageProof;
 }
 export interface VisibleBubble {
@@ -362,7 +363,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       }
     });
   }
-  function authorizeDelivery(id: string, beforeSend?: () => void) {
+  function authorizeDelivery(id: string, beforeSend?: (readQueue: () => ReturnType<typeof readStatus>) => void) {
     return use(db => {
       requireRunning(db);
       const row = db.prepare("SELECT * FROM outgoing WHERE account=? AND id=? AND status='claimed'").get(config.accountId, id);
@@ -376,7 +377,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         AND COALESCE(json_extract(payload,'$.contextOnly'),0)=0`)
         .get(config.accountId,delivery.peerId,delivery.mention?.username??null,delivery.mention?.username??null,delivery.mention?.username??null):undefined;
       const stale=delivery.profile==='companion'&&(group?Number(lastDirected?.seq??0)>Number(delivery.context.split(':')[1]??0):delivery.context!==`desktop:${latest?.seq}`);
-      if (!stale) beforeSend?.();
+      // Authorization already owns the queue write transaction.
+      if (!stale) beforeSend?.(() => readStatus(db));
       db.prepare('UPDATE outgoing SET status=?,error=?,payload=? WHERE id=?').run(stale ? 'cancelled' : 'ready', stale ? 'A newer incoming message superseded this companion reply' : null,
         JSON.stringify({ ...JSON.parse(String(row.payload)), ...(stale ? { cancelCause: 'superseded' } : {}) }), id);
       if (stale) db.prepare('DELETE FROM ui_lease WHERE delivery=?').run(id);
@@ -455,13 +457,13 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
           evidence = { observedAt: now() };
         }
       }
-      const deferredImage = !!config.database && delivery.kind === 'image' && input.status === 'uncertain'
-        && input.receiptIssue === 'image-unmatched';
+      const deferredMedia = !!config.database && delivery.kind !== 'text' && input.status === 'uncertain'
+        && input.receiptIssue === `${delivery.kind}-unmatched`;
       db.prepare('UPDATE outgoing SET status=?,evidence=?,error=?,payload=? WHERE id=?')
         .run(input.status, evidence ? JSON.stringify(evidence) : null, input.error?.slice(0,300) ?? null,
-          deferredImage ? JSON.stringify({ ...JSON.parse(String(row.payload)), imageReceiptDeferredAt: now() }) : row.payload, input.id);
+          deferredMedia ? JSON.stringify({ ...JSON.parse(String(row.payload)), mediaReceiptDeferredAt: now() }) : row.payload, input.id);
       db.prepare('DELETE FROM ui_lease WHERE delivery=?').run(input.id);
-      if (input.status === 'uncertain' && !deferredImage) writeSendHold(db, input.error!, input.id);
+      if (input.status === 'uncertain' && !deferredMedia) writeSendHold(db, input.error!, input.id);
       const hold = sendHold(db);
       if (recovery && hold?.deliveryId === input.id) {
         db.prepare('DELETE FROM send_hold WHERE account=?').run(config.accountId);
@@ -573,9 +575,11 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     });
   }
   function pendingReconciliation() {
-    return use(db => config.database ? db.prepare(`SELECT * FROM outgoing WHERE account=? AND status='uncertain'
-      AND COALESCE(json_extract(payload,'$.imageReceiptDeferredAt'),?)>=?
-      ORDER BY json_extract(payload,'$.imageReceiptDeferredAt') IS NOT NULL,rowid`)
+    return use(db => config.database ? db.prepare(`SELECT * FROM (
+      SELECT outgoing.*, outgoing.rowid AS row_order, COALESCE(json_extract(payload,'$.mediaReceiptDeferredAt'),
+        json_extract(payload,'$.imageReceiptDeferredAt')) AS deferred_at
+      FROM outgoing WHERE account=? AND status='uncertain'
+    ) WHERE COALESCE(deferred_at,?)>=? ORDER BY deferred_at IS NOT NULL,row_order`)
       .all(config.accountId, now(), now() - 600_000).map(decode) : []);
   }
   function reconcileReceipt(input: VisibleReceipt) { return receipt(input, true); }
@@ -585,8 +589,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     db.prepare('DELETE FROM send_hold WHERE account=?').run(config.accountId);
     return db.prepare('DELETE FROM channel_pause WHERE account=?').run(config.accountId);
   }); }
-  function status() {
-    return use(db => ({ enabled: config.enabled, accountId: config.accountId, ownerBound: !!config.ownerPeerId,
+  function readStatus(db: DatabaseSync) {
+    return { enabled: config.enabled, accountId: config.accountId, ownerBound: !!config.ownerPeerId,
       exchangeDirectory: config.exchangeDirectory,
       paused: !!(pauseState(db) || sendHold(db)) || manualControlState(config.queueDirectory).active, alert: pauseState(db) ?? sendHold(db),
       manualControl:manualControlState(config.queueDirectory),
@@ -594,8 +598,9 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       contactScope: config.multiUser?'identified-chats':'owner-only', contacts: config.contacts,
       incoming: db.prepare('SELECT status,COUNT(*) AS count FROM incoming WHERE account=? GROUP BY status').all(config.accountId),
       outgoing: db.prepare('SELECT status,COUNT(*) AS count FROM outgoing WHERE account=? GROUP BY status').all(config.accountId),
-      uiBusy: !!db.prepare('SELECT 1 FROM ui_lease').get() }));
+      uiBusy: !!db.prepare('SELECT 1 FROM ui_lease').get() };
   }
+  const status = () => use(readStatus);
   const incomingBatch=(messages:VisibleIncoming[])=>use(db=>{requireReceiving(db);return messages.map(input=>incomingWithDb(input,db));});
   function deliveryByClient(clientId:string) { return use(db=>{
     const row=db.prepare('SELECT * FROM outgoing WHERE account=? AND client=?').get(config.accountId,clientId);

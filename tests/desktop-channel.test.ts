@@ -278,20 +278,20 @@ test('group mentions follow the stable member username through renames, queueing
   f.config.database = { accountDirectory: 'wxid_self_fixture', selfUsername: 'wxid_self', ownerUsername: 'wxid_owner' };
   const contact = { peerId: 'room', uiLabel: '测试群', identityNote: 'synthetic group', kind: 'group' as const,
     username: '123@chatroom', actorUsername: 'wxid_j', actorName: '旧昵称',
-    members: [{ username: 'wxid_j', name: '小Q' }, { username: 'wxid_other', name: '小Q' }] };
+    members: [{ username: 'wxid_j', name: '小J' }, { username: 'wxid_other', name: '小J' }] };
   f.config.contacts.push(contact);
   const input = { peerId: 'room', clientId: 'renamed-member', kind: 'text' as const, text: '回复', context: '', profile: 'control' as const,
     mention: { username: 'wxid_j', name: '历史昵称' } };
   const queued = f.store.enqueue(input);
-  assert.deepEqual(queued.mention, { username: 'wxid_j', name: '小Q' });
-  assert.throws(() => f.store.enqueue({ ...input, mention: { username: 'wxid_other', name: '小Q' } }), /different group recipient/);
+  assert.deepEqual(queued.mention, { username: 'wxid_j', name: '小J' });
+  assert.throws(() => f.store.enqueue({ ...input, mention: { username: 'wxid_other', name: '小J' } }), /different group recipient/);
   const first = f.store.claimDelivery()!; f.store.authorizeDelivery(first.id);
   f.store.receipt({ id: first.id, leaseId: first.leaseId!, status: 'rejected', uiLabel: '测试群', error: 'Not sent' });
-  contact.members[0].name = '改过名的小Q';
+  contact.members[0].name = '改过名的小J';
   const retry = f.store.enqueue(input);
   assert.equal(retry.id, first.id);
   assert.equal(retry.peerId, 'room');
-  assert.deepEqual(retry.mention, { username: 'wxid_j', name: '改过名的小Q' });
+  assert.deepEqual(retry.mention, { username: 'wxid_j', name: '改过名的小J' });
   contact.members[0].name = '领取时的新名字';
   const claimed = f.store.claimDelivery()!;
   assert.deepEqual(claimed.mention, { username: 'wxid_j', name: '领取时的新名字' });
@@ -304,7 +304,7 @@ test('group mentions require one current username match and a departed member ca
   f.config.multiUser = true;
   f.config.database = { accountDirectory: 'wxid_self_fixture', selfUsername: 'wxid_self', ownerUsername: 'wxid_owner' };
   const contact = { peerId: 'room', uiLabel: '测试群', identityNote: 'synthetic group', kind: 'group' as const,
-    username: '123@chatroom', members: [{ username: 'wxid_j', name: '小Q' }] };
+    username: '123@chatroom', members: [{ username: 'wxid_j', name: '小J' }] };
   f.config.contacts.push(contact);
   const input = { peerId: 'room', clientId: 'missing-member', kind: 'text' as const, text: '回复', context: '', profile: 'control' as const,
     mention: { username: 'wxid_j', name: '旧名字' } };
@@ -313,7 +313,7 @@ test('group mentions require one current username match and a departed member ca
   contact.members.pop();
   const obsolete = f.store.enqueue(input);
   const next = f.store.enqueue({ ...input, peerId: 'owner', clientId: 'next', mention: null });
-  contact.members = [{ username: 'wxid_other', name: '小Q' }];
+  contact.members = [{ username: 'wxid_other', name: '小J' }];
   assert.equal(f.store.claimDelivery()!.id, next.id);
   assert.equal(f.store.getDelivery(obsolete.id).status, 'rejected');
   assert.equal(f.store.getDelivery(obsolete.id).mention?.username, 'wxid_j');

@@ -1,0 +1,33 @@
+[Unit]
+Description=Ruanruan Codex image generation runtime
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=/PATH/TO/ruanruan
+ExecStart=/usr/bin/node scripts/codex-runtime.mjs
+ExecStartPost=/usr/bin/timeout 45 /bin/sh -c 'until test -S "$WCB_DATA_DIR/codex-runtime.sock"; do sleep 0.1; done'
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=WCB_RUNTIME_KIND=image
+Environment=WCB_DATA_DIR=%h/.wechat-codex-desktop/image-runtime
+Environment=WCB_BUILD_DIR=/PATH/TO/ruanruan/dist-desktop
+Environment=CODEX_HOME=%h/.local/share/ruanruan-image-runtime
+Environment=CODEX_SQLITE_HOME=%h/.wechat-codex-desktop/image-runtime/native
+UMask=0077
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+Slice=wechat-image.slice
+MemoryHigh=512M
+MemoryMax=768M
+MemorySwapMax=256M
+CPUWeight=30
+Nice=10
+
+[Install]
+WantedBy=default.target

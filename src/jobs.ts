@@ -118,6 +118,7 @@ export function launchJob(job: Job): void {
       '--property=NoNewPrivileges=no', '--property=PrivateTmp=no',
       ...jobResourceProperties(job),
       '--setenv=PATH=/usr/local/bin:/usr/bin:/bin', `--setenv=WCB_DATA_DIR=${DATA_DIR}`,
+      ...(process.env.WCB_THREAD_SECTIONS === '1' ? ['--setenv=WCB_THREAD_SECTIONS=1'] : []),
       ...(process.env.WCB_CODEX_RUNTIME_SOCKET ? [`--setenv=WCB_CODEX_RUNTIME_SOCKET=${process.env.WCB_CODEX_RUNTIME_SOCKET}`] : []),
       ...['WCB_FISHING_GROUP_ID', 'WCB_FISHING_GROUP_NAME'].flatMap(key =>
         process.env[key] ? [`--setenv=${key}=${process.env[key]}`] : []),

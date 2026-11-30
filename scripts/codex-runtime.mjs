@@ -9,8 +9,14 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { llmRuntimeRegistration } = await import(pathToFileURL(resolve(process.env.WCB_BUILD_DIR ?? 'dist', 'src/llm.js')).href);
 const { archiveRetiredThreads } = await import(pathToFileURL(resolve(process.env.WCB_BUILD_DIR ?? 'dist', 'src/thread-retirement.js')).href);
+const { characterSectionCoordinator, listCharacterThreads, CHARACTER_SECTION_NAME } = await import(pathToFileURL(resolve(process.env.WCB_BUILD_DIR ?? 'dist', 'src/thread-sections.js')).href);
+const { createSectionPublisher } = await import(pathToFileURL(resolve(process.env.WCB_BUILD_DIR ?? 'dist', 'src/codex/section-publisher.js')).href);
+const { saveJson } = await import(pathToFileURL(resolve(process.env.WCB_BUILD_DIR ?? 'dist', 'src/store.js')).href);
 
 const directory = process.env.WCB_DATA_DIR || join(homedir(), '.wechat-codex-desktop', 'app');
+const imageOnlyRuntime = process.env.WCB_RUNTIME_KIND === 'image';
+const nativeSections = process.env.WCB_THREAD_SECTIONS === '1' && !imageOnlyRuntime
+  && process.env.WCB_ENTRY_ROLE !== 'control';
 const path = join(directory, 'codex-runtime.sock');
 mkdirSync(directory, { recursive: true, mode: 0o700 });
 try {
@@ -67,6 +73,7 @@ upstream.on('line', line => {
     if (value.result?.thread?.ephemeral) ephemeralThreads.set(thread, value.result);
     if (thread) clients.get(owner.socket)?.add(thread);
     reply(owner.socket, { ...value, id: owner.id });
+    if (!value.error && owner.method === 'thread/section/move') scheduleSections();
     return;
   }
   const thread = value.params?.threadId ?? value.params?.thread?.id;
@@ -83,6 +90,7 @@ upstream.on('line', line => {
     ephemeralThreads.get(thread).thread.status = value.params.status;
   }
   if (value.method === 'thread/closed') ephemeralThreads.delete(thread);
+  if (value.method === 'turn/completed') scheduleSections();
   if (value.id !== undefined) {
     const owner = [...clients].find(([, threads]) => threads.has(thread))?.[0];
     if (owner) { requests.set(value.id, owner); reply(owner, value); }
@@ -103,9 +111,48 @@ const maintenanceRpc = (method, params) => new Promise((resolve, reject) => {
   maintenanceRequests.set(id, { resolve, reject, timer });
   send({ id, method, params });
 });
+const sections = characterSectionCoordinator(maintenanceRpc);
+const sectionPublisher = nativeSections ? createSectionPublisher(registration) : undefined;
+let sectionSweep;
+let sectionTimer;
+function scheduleSections() {
+  if (!nativeSections || sectionTimer) return;
+  sectionTimer = setTimeout(() => { sectionTimer = undefined; void sweepSections(); }, 1000);
+  sectionTimer.unref();
+}
+async function sweepSections() {
+  if (!nativeSections) return;
+  if (sectionSweep) { scheduleSections(); return; }
+  sectionSweep = true;
+  const report = { checkedAt: new Date().toISOString(), sectionName: CHARACTER_SECTION_NAME,
+    threads: [], published: [], pending: [], errors: [] };
+  try {
+    const threads = await listCharacterThreads(directory, maintenanceRpc);
+    for (const thread of threads) {
+      try {
+        const result = await sections.ensure(thread);
+        report.sectionId = result.sectionId;
+        report.threads.push(thread.id);
+        if (sectionPublisher) {
+          const published = await sectionPublisher.publish(thread);
+          if (published.pending) report.pending.push(thread.id);
+          else { report.publishedSectionId = published.sectionId; report.published.push(thread.id); }
+        }
+      } catch (error) { report.errors.push({ threadId: thread.id, error: String(error) }); }
+    }
+    if (sectionPublisher) report.published = [...new Set([...report.published,
+      ...await sectionPublisher.reconcileExisting(directory)])];
+  } catch (error) { report.errors.push({ error: String(error) }); }
+  finally {
+    try { saveJson(join(directory, 'thread-sections.json'), report); }
+    catch (error) { console.error('Character section report deferred:', String(error)); }
+    if (report.errors.length) console.error('Character section reconciliation deferred:', JSON.stringify(report.errors));
+    sectionSweep = false;
+  }
+}
 let sweeping = false;
 async function sweepRetired() {
-  if (sweeping) return;
+  if (imageOnlyRuntime || sweeping) return;
   sweeping = true;
   try { await archiveRetiredThreads(directory, maintenanceRpc, () => new Set([...clients.values()].flatMap(threads => [...threads]))); }
   catch (error) { console.error('Retired thread sweep deferred:', String(error)); }
@@ -114,7 +161,12 @@ async function sweepRetired() {
 const retirementTimer = setInterval(() => { void sweepRetired(); }, 60000);
 retirementTimer.unref();
 void sweepRetired();
-const allowed = new Set(['thread/start', 'thread/resume', 'thread/name/set', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/compact/start', 'account/read']);
+const sectionSweepTimer = setInterval(() => { void sweepSections(); }, 60000);
+sectionSweepTimer.unref();
+scheduleSections();
+const allowed = new Set(['thread/start', 'thread/resume', 'thread/name/set', 'thread/read', 'thread/list',
+  'threadSection/list', 'threadSection/create', 'thread/section/move',
+  'turn/start', 'turn/steer', 'turn/interrupt', 'thread/compact/start', 'account/read']);
 const server = createServer(socket => {
   clients.set(socket, new Set());
   createInterface({ input: socket }).on('line', line => {
@@ -127,6 +179,11 @@ const server = createServer(socket => {
     if (value.method === 'initialized') return;
     if (!value.method && requests.get(value.id) === socket) { requests.delete(value.id); send(value); return; }
     if (!allowed.has(value.method)) { reply(socket, { id: value.id, error: { code: -32601, message: 'Unsupported runtime request' } }); return; }
+    if (value.method === 'threadSection/create' && value.params?.name === CHARACTER_SECTION_NAME) {
+      void sections.section().then(section => reply(socket, { id: value.id, result: { section } }),
+        error => reply(socket, { id: value.id, error: { code: -32603, message: String(error) } }));
+      return;
+    }
     // Older acceptance builds omit this field. Only callers that explicitly
     // need resumable production history should create a persistent thread.
     if (value.method === 'thread/start') value.params = { ...value.params, ephemeral: value.params?.ephemeral ?? true };
@@ -156,6 +213,7 @@ const server = createServer(socket => {
   });
 });
 server.listen(path, () => { chmodSync(path, 0o600); console.log('Codex runtime ready'); });
-function stop() { clearInterval(retirementTimer); server.close(); for (const socket of clients.keys()) socket.destroy(); codex.kill('SIGTERM'); }
+function stop() { clearInterval(retirementTimer); clearInterval(sectionSweepTimer); clearTimeout(sectionTimer);
+  sectionPublisher?.close(); server.close(); for (const socket of clients.keys()) socket.destroy(); codex.kill('SIGTERM'); }
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
