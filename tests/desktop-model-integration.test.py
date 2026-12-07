@@ -119,6 +119,10 @@ class ModelIntegrationTests(unittest.TestCase):
 
     def act(self, action, args):
         self.trace.append(('ui', action, dict(args)))
+        if action == 'sequence':
+            for step in args['steps']:
+                self.act(step['action'], {**step, 'leaseId': args['leaseId']})
+            return {}
         if action == 'screenshot':
             return {'screenshot': str(self.screen)}
         if action == 'click' and (args['x'], args['y']) == self.mention_point:

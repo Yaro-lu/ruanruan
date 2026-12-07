@@ -34,7 +34,7 @@ class PrivateReaderTests(unittest.TestCase):
     def assert_refused_without_io(self,reader):
         sequence=reader.sequence
         with patch.object(driver.os,'write') as write,patch.object(driver.os,'read') as read:
-            with self.assertRaisesRegex(RuntimeError,'connection is invalid; restart required'):
+            with self.assertRaisesRegex(driver.ReaderConnectionError,'connection is invalid; restart required'):
                 reader.call('verify',timeout=.05)
         write.assert_not_called();read.assert_not_called()
         self.assertEqual(reader.sequence,sequence)
@@ -55,15 +55,19 @@ class PrivateReaderTests(unittest.TestCase):
             if calls==1:return write(fd,data[:5])
             raise BrokenPipeError('injected broken input')
         with patch.object(driver.os,'write',side_effect=partial):
-            with self.assertRaises(BrokenPipeError):reader.call('prepare')
+            with self.assertRaisesRegex(driver.ReaderConnectionError,'injected broken input') as raised:
+                reader.call('prepare')
+        self.assertIsInstance(raised.exception.__cause__,BrokenPipeError)
         self.assertEqual(requests.read(65536),b'{"id"');self.assertTrue(reader.broken)
         self.assert_refused_without_io(reader)
 
     def test_zero_length_write_is_failure_not_a_busy_loop(self):
         reader,_,_=self.reader()
         with patch.object(driver.os,'write',return_value=0) as write:
-            with self.assertRaisesRegex(BrokenPipeError,'input stopped'):reader.call('poll')
-        write.assert_called_once();self.assert_refused_without_io(reader)
+            with self.assertRaisesRegex(driver.ReaderConnectionError,'input stopped') as raised:
+                reader.call('poll')
+        self.assertIsInstance(raised.exception.__cause__,BrokenPipeError)
+        write.assert_called_once();self.assertTrue(reader.broken);self.assert_refused_without_io(reader)
 
     def test_timeout_cannot_consume_late_response_in_a_new_request(self):
         reader,requests,replies=self.reader()

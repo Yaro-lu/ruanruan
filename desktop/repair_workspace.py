@@ -22,6 +22,7 @@ CONTEXT = {'package.json', 'package-lock.json', 'tsconfig.json', '.gitignore', '
 SKIP = {'.git', 'node_modules', '__pycache__', '.cache', 'assets', 'acceptance', 'artifacts', 'exports', 'upstream', 'vendor'}
 GENERATED = {'.repair-build', '.repair-validation'}
 PROTECTED = {'desktop/repair_workspace.py', 'desktop/repair_worker.py', 'desktop/repair_queue.py',
+    'desktop/update_notes.py', 'docs/UPDATES.md',
     'desktop/background_budget.py', 'desktop/repair_capsule.py',
     'desktop/deployment_hold.py', 'desktop/deploy_hold.py', 'src/desktop/deployment-hold.ts',
     'desktop/install_database_transport.py',

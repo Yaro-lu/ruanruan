@@ -1,4 +1,4 @@
-# 阮阮 V1.2.1
+# 阮阮 V1.2.2
 
 **简体中文** | [English](README.en.md)
 
@@ -8,13 +8,13 @@
 
 [模型与 API](#模型接入与推荐) · [部署前准备](#部署前准备) · [具体部署流程](#具体部署流程) · [AI 部署提示词](#复制给-codex-或其他编程助手) · [对话展示](#对话展示)
 
-**V1.2.1 · 2026-11-30 · 人格 V2。** 本版加入 Linux 安装向导，并更新群聊接话、生活心跳、图片生成与视频发送回执。新部署从空库开始积累自己的记录。[更新记录](CHANGELOG.md) · [更新报告](docs/RELEASE-1.2.1.md) · [数据库结构](docs/DATABASE.md) · [部署说明](docs/DEPLOYMENT.md)
+**V1.2.2 · 2026-12-07 · 人格 V2。** 本版修复群标题、原生 @、朋友圈窗口与审稿超时，更新生成和审核规则，并加入可选群处理接口。新部署从空库开始积累自己的记录。[更新说明](docs/UPDATES.md) · [版本记录](CHANGELOG.md) · [数据库结构](docs/DATABASE.md) · [部署说明](docs/DEPLOYMENT.md)
 
 ## 模型接入与推荐
 
 ### 哪个环节会调用模型
 
-下表列出 V1.2.1 角色示例和一套已使用的 API 配置。模型 ID、推理档位和 `fast` 的可用性取决于接入端点。使用 API 配置时，M1 和 M3 通过本机 Codex 运行器访问所选供应方，额度计入该 API 账号。切到 Codex 登录后端时，人物生成使用该登录账号的模型权限。[角色配置示例](character-models.example.json)
+下表列出 V1.2.2 角色示例和一套已使用的 API 配置。模型 ID、推理档位和 `fast` 的可用性取决于接入端点。使用 API 配置时，M1 和 M3 通过本机 Codex 运行器访问所选供应方，额度计入该 API 账号。切到 Codex 登录后端时，人物生成使用该登录账号的模型权限。[角色配置示例](character-models.example.json)
 
 | 环节 | 参考模型与档位 | 调用时机与路径 |
 | --- | --- | --- |
@@ -89,7 +89,7 @@ node scripts/setup-linux.mjs
 ### 复制给 Codex 或其他编程助手
 
 ```text
-请在当前 Linux 主机部署 https://github.com/Yaro-lu/ruanruan 的 V1.2.1。先读取 README.md、AGENTS.md、desktop/AGENTS.md 和 docs/DEPLOYMENT.md，并确认代码版本和当前部署用户。
+请在当前 Linux 主机部署 https://github.com/Yaro-lu/ruanruan 的 V1.2.2。先读取 README.md、AGENTS.md、desktop/AGENTS.md 和 docs/DEPLOYMENT.md，并确认代码版本和当前部署用户。
 1. 检查是否已有实例、运行时、磁盘/内存、端口和 Docker 网络。新装从空数据目录初始化，升级先备份，仅变更本项目。
 2. 列出需要我准备的微信登录、管理员绑定、模型端点和可选服务。请告诉我凭据文件位置与权限，由我在本机填写。按角色示例配置 M0–M3，并报告实际选中的供应方、模型、推理档位和调用方式。
 3. 在本机完成依赖安装、桌面构建和临时目录离线验证；写入私有配置、人格 V2 链接和项目子网，安装 systemd 及人工接管，先启动登录桌面。提供我可以打开的本机入口。

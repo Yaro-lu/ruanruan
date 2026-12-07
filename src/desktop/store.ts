@@ -1,3 +1,5 @@
+import { memberFamiliarity } from '../group-gateway/familiarity.js';
+import { gatewaySchema, externalRoute, gatewayIncoming, gatewayLease, gatewayAck, gatewayCommandValid, gatewayClientId, type ProcessorCommand } from '../group-gateway/store.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, sep } from 'node:path';
@@ -25,6 +27,7 @@ export interface DesktopDelivery {
   cancelCause?: 'superseded';
   mediaReceiptDeferredAt?: number;
   queuedAt?: number;
+  processorCommand?: ProcessorCommand;
 }
 export interface VisibleIncoming {
   peerId: string; uiLabel: string; sourceMessageId: string; text: string;
@@ -91,6 +94,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         CREATE TABLE IF NOT EXISTS channel_pause(account TEXT PRIMARY KEY,payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS send_hold(account TEXT PRIMARY KEY,payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS observations(account TEXT PRIMARY KEY,payload TEXT NOT NULL);`);
+      gatewaySchema(db);
       db.exec('BEGIN IMMEDIATE');
       db.exec('CREATE TABLE IF NOT EXISTS media_requests(source TEXT PRIMARY KEY,requested INTEGER NOT NULL,status TEXT NOT NULL);');
       try {
@@ -99,7 +103,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
           db.prepare(`UPDATE outgoing SET status=CASE WHEN status='claimed' THEN 'cancelled' ELSE 'uncertain' END,
             error='Desktop operation lease expired; inspect the UI before any resend' WHERE id=? AND status IN ('claimed','ready')`).run(lease.delivery);
           db.exec('DELETE FROM ui_lease');
-          const expired = db.prepare('SELECT account,status FROM outgoing WHERE id=?').get(lease.delivery);
+          const expired = db.prepare('SELECT account,status,payload FROM outgoing WHERE id=?').get(lease.delivery);
           if (expired?.account === config.accountId && expired.status === 'uncertain')
             writeSendHold(db, 'Desktop operation expired after authorization; checking the original receipt', String(lease.delivery));
         }
@@ -180,6 +184,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       const message: IncomingMessage = { from_user_id: input.peerId, to_user_id: config.accountId, desktopSourceId:input.sourceMessageId,
         create_time_ms: input.database?.createdAt ?? now(), message_type: MessageType.USER, message_state: MessageState.FINISH, item_list: items };
       const contact=desktopContact(config,input.peerId);
+      const external = gatewayIncoming(db,config,contact,input,fingerprint,now());
+      if(external)return external;
       if (input.unavailableMedia) message.unavailableMedia = input.unavailableMedia;
       if (input.replyTo) message.replyTo=input.replyTo;
       if(input.database?.atUsernames)message.mentions=[...input.database.atUsernames];
@@ -247,6 +253,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       const rows = db.prepare("SELECT seq,payload FROM incoming WHERE account=? AND status='pending' ORDER BY seq").all(config.accountId);
       for (const row of rows) {
         const message:IncomingMessage=JSON.parse(String(row.payload));
+        if(message.chatContext?.kind==='group' && externalRoute(db,config.accountId,message.chatContext.conversationId)?.processor && externalRoute(db,config.accountId,message.chatContext.conversationId)?.processor!=='ruanruan')continue;
         const actor=JSON.stringify([message.from_user_id,message.chatContext?.actorId??message.from_user_id]);
         if (waitingActors.has(actor)) continue;
         if (message.desktopVoiceWaitUntil && now()<message.desktopVoiceWaitUntil && !message.localMedia
@@ -286,22 +293,29 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
   function mediaRequests() { return use(db=>db.prepare("SELECT source FROM media_requests WHERE status='pending' ORDER BY requested LIMIT 4").all().map(row=>String(row.source))); }
   function finishMediaRequest(source:string) {use(db=>db.prepare("UPDATE media_requests SET status='done' WHERE source=?").run(source));}
   function enqueue(input: { peerId: string; clientId: string; kind: Kind; text?: string; file?: string;
-    context: string; thread?: string; profile: ConversationProfile; mentionOnly?: boolean; mention?: {username:string;name:string}|null }): DesktopDelivery {
+    context: string; thread?: string; profile: ConversationProfile; processorCommand?:ProcessorCommand; expectedFileSha256?:string; mentionOnly?: boolean; mention?: {username:string;name:string}|null }): DesktopDelivery {
     requireDesktopEnabled(config); const contact = desktopContact(config, input.peerId);
     if (!input.clientId || !['text','image','video'].includes(input.kind)) throw new Error('Invalid desktop delivery');
     const mentionOnly = input.mentionOnly === true && contact.kind === 'group' && input.text === '';
     if (input.kind === 'text' && (typeof input.text !== 'string' || (!input.text.trim() && !mentionOnly) || input.text.length > 20000)) throw new Error('Expected nonempty desktop text of at most 20000 characters');
     const file = input.kind === 'text' ? undefined : readFileSync(input.file!);
+    if(input.expectedFileSha256 && (!file||digest(file)!==input.expectedFileSha256))throw Error('ASSET_CONTENT_CHANGED');
     const fingerprint = digest(JSON.stringify([input.peerId, input.kind, input.text, file && digest(file)]));
     const requestedMention = contact.kind === 'group' && input.kind === 'text'
       ? input.mention === null ? undefined : input.mention ?? (contact.actorUsername
         ? { username: contact.actorUsername, name: contact.actorName ?? '' } : undefined)
       : undefined;
     return use(db => {
+      const owner=externalRoute(db,config.accountId,contact.username??'');
+      if(owner&&owner.processor!=='ruanruan'&&!input.processorCommand)throw Error('ROOM_ASSIGNED_TO_EXTERNAL_PROCESSOR');
       const old = db.prepare('SELECT * FROM outgoing WHERE account=? AND client=?').get(config.accountId, input.clientId);
       if (old) {
         if (old.fingerprint !== fingerprint) throw new Error('Delivery client ID was reused for a different recipient or content');
         const previous = decode(old);
+        if(input.processorCommand){
+          if(JSON.stringify(previous.processorCommand)!==JSON.stringify(input.processorCommand))throw Error('IDEMPOTENCY_CONFLICT');
+          return previous;
+        }
         if (previous.mention?.username !== requestedMention?.username)
           throw new Error('Delivery client ID was reused for a different group recipient');
         if (previous.status === 'rejected' || (previous.status === 'cancelled' && previous.cancelCause !== 'superseded')) {
@@ -314,10 +328,11 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         }
         return decode(old);
       }
+      if(input.processorCommand)gatewayCommandValid(db,config.accountId,input.processorCommand,now());
       requireRunning(db);
       const delivery: DesktopDelivery = { id: randomUUID(), accountId: config.accountId, peerId: input.peerId,
         uiLabel: contact.uiLabel, clientId: input.clientId, kind: input.kind, text: input.text,
-        context: input.context, thread: input.thread, profile: input.profile, status: 'queued', queuedAt: now() };
+        context: input.context, thread: input.thread, profile: input.profile, status: 'queued', queuedAt: now(), ...(input.processorCommand?{processorCommand:input.processorCommand}:{}) };
       if (contact.kind === 'group' && input.kind === 'text') {
         const mention = currentMention(contact, requestedMention);
         if(mention)delivery.mention=mention;
@@ -348,6 +363,10 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         const row = db.prepare("SELECT * FROM outgoing WHERE account=? AND status='queued' ORDER BY rowid LIMIT 1").get(config.accountId);
         if (!row) return undefined;
         const delivery = decode(row), contact = desktopContact(config, delivery.peerId, delivery.uiLabel);
+        if(delivery.processorCommand){
+          try {gatewayCommandValid(db,config.accountId,delivery.processorCommand,now());}
+          catch(error){db.prepare("UPDATE outgoing SET status='cancelled',error=? WHERE id=?").run(String(error),delivery.id);continue;}
+        }
         try { delivery.mention = currentMention(contact, delivery.mention); }
         catch (error) {
           if (!(error instanceof SendRejected)) throw error;
@@ -359,7 +378,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         db.prepare("UPDATE outgoing SET status='claimed',lease_id=?,lease_until=?,payload=? WHERE id=?")
           .run(leaseId, until, JSON.stringify(payload), delivery.id);
         db.prepare('INSERT INTO ui_lease VALUES(1,?,?,?)').run(leaseId, delivery.id, until);
-        return { ...delivery, status: 'claimed', leaseId, leaseUntil: until };
+        if(delivery.processorCommand)db.prepare("UPDATE outgoing SET status='ready' WHERE id=?").run(delivery.id);
+        return { ...delivery, status: delivery.processorCommand?'ready':'claimed', leaseId, leaseUntil: until };
       }
     });
   }
@@ -406,8 +426,10 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       if (lease && lease.id !== leaseId) throw new Error('Desktop is reserved by another conversation operation');
       if (!lease && leaseId) throw new Error('Desktop lease expired or was cancelled');
       if (lease) {
-        const row = db.prepare('SELECT account,status FROM outgoing WHERE id=?').get(lease.delivery);
+        const row = db.prepare('SELECT account,status,payload FROM outgoing WHERE id=?').get(lease.delivery);
         if (row?.account !== config.accountId || row.status !== 'ready') throw new Error('Desktop delivery is not authorized for UI actions');
+        const command=JSON.parse(String(row.payload)).processorCommand;
+        if(command)gatewayCommandValid(db,config.accountId,command,now());
       }
     });
   }
@@ -606,6 +628,70 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     const row=db.prepare('SELECT * FROM outgoing WHERE account=? AND client=?').get(config.accountId,clientId);
     return row?decode(row):undefined;
   }); }
-  return { path, deliveryByClient, incomingBatch, incoming, takeIncoming, finishIncoming, storedIncoming, mediaInfo, requestMedia, mediaRequests, finishMediaRequest, enqueue, getDelivery, claimDelivery, authorizeDelivery, cancelUnsent,
+  function processorCall(processor: string, method: string, args: any): any {
+    return use(db => {
+      if (method === 'events.claim' && (pauseState(db) || sendHold(db) || manualControlState(config.queueDirectory).active)) return { events: [], blocked: true };
+      if (method === 'events.claim') return gatewayLease(db, config.accountId, processor, now(), Math.max(1, Math.min(100, Number(args.limit) || 20)));
+      if (method === 'events.ack' || method === 'events.renew') return gatewayAck(db, config.accountId, processor, args.leaseId, args.eventIds ?? [], now(), method === 'events.renew');
+      if (method === 'commands.get') {
+        const row = db.prepare('SELECT * FROM outgoing WHERE account=? AND id=?').get(config.accountId, args.commandId);
+        if (!row) throw Error('NOT_FOUND');
+        const d = decode(row); if (d.processorCommand?.processorId !== processor) throw Error('UNAUTHORIZED');
+        return { commandId: d.id, status: ({ sent: 'succeeded', claimed: 'running', ready: 'running' } as Record<string, string>)[d.status] ?? d.status, error: d.error, receipt: d.evidence?.database ? { serverId: d.evidence.database.serverId, observedAt: d.evidence.observedAt } : undefined };
+      }
+      const route = externalRoute(db, config.accountId, args.roomId);
+      if (!route || route.processor !== processor) throw Error('ROOM_NOT_ASSIGNED');
+      const contact = config.contacts.find(c => c.username === args.roomId)!;
+      if (method === 'rooms.get') return { roomId: args.roomId, displayName: contact.uiLabel, routeRevision: route.revision, selfMemberId:config.database?.selfUsername };
+      if (method === 'rooms.members') return { observedAt: contact.rosterObservedAt, complete:contact.rosterComplete===true, members: contact.members?.map(m => ({ id: m.username, displayName: m.name, role: 'unknown' })) };
+      if(method==='members.familiarity'){
+        if(!contact.members?.some(m=>m.username===args.memberId)||!Number.isSafeInteger(args.before)||args.before<=0||args.before>now())throw Error('INVALID_ARGUMENT');
+        return memberFamiliarity(config,args.memberId,args.before);
+      }
+      if (method === 'capabilities.describe') {
+        const assets=Object.entries(config.processorAssets??{}).filter(([,a])=>a.processorId===processor&&a.roomId===args.roomId).map(([assetId])=>({assetId,kind:'image'}));
+        return { capabilities: ['events.read', 'rooms.read', 'messages.send', 'messages.mention',...(assets.length?['messages.sendAsset']:[])], assets, unsupported: ['member.remove', 'media.read', 'media.upload'] };
+      }
+      if (method === 'history.read') return { events: (db.prepare('SELECT rowid AS seq,payload FROM processor_events WHERE account=? AND room=? AND rowid<? ORDER BY rowid DESC LIMIT ?').all(config.accountId, args.roomId, Number(args.beforeSeq) || Number.MAX_SAFE_INTEGER, Math.max(1, Math.min(100, Number(args.limit) || 20))) as any[]).map(r => ({ ...JSON.parse(r.payload), seq: r.seq, contextOnly: true })) };
+      throw Error('UNKNOWN_METHOD');
+    });
+  }
+  function processorRoute(room: string, processor: string, expectedRevision: number) {
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(processor) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw Error('INVALID_ARGUMENT');
+    if (!config.contacts.some(c => c.kind === 'group' && c.username === room)) throw Error('Unknown verified room');
+    return use(db => {
+      const old = externalRoute(db, config.accountId, room);
+      if ((old?.revision ?? 0) !== expectedRevision) throw Error('ROUTE_CHANGED');
+      if (db.prepare("SELECT 1 FROM outgoing WHERE account=? AND json_extract(payload,'$.peerId')=? AND status IN ('queued','claimed','ready','uncertain')").get(config.accountId, config.contacts.find(c => c.username === room)!.peerId)) throw Error('ROOM_BUSY');
+      if (db.prepare('SELECT 1 FROM processor_events WHERE account=? AND room=? AND acked=0 AND lease_until>?').get(config.accountId, room, now())) throw Error('ROOM_BUSY');
+      const revision = expectedRevision + 1;
+      db.prepare('INSERT INTO processor_routes(account,room,processor,revision,start_seq) VALUES(?,?,?,?,0) ON CONFLICT(account,room) DO UPDATE SET processor=excluded.processor,revision=excluded.revision').run(config.accountId, room, processor, revision);
+      db.prepare("UPDATE processor_events SET processor=?,revision=?,lease=NULL,lease_until=0,payload=json_set(payload,'$.contextOnly',json('true')) WHERE account=? AND room=? AND acked=0").run(processor, revision, config.accountId, room);
+      db.prepare("UPDATE incoming SET status='processed' WHERE account=? AND peer=? AND status='pending'").run(config.accountId, config.contacts.find(c => c.username === room)!.peerId);
+      return { roomId: room, processorId: processor, routeRevision: revision };
+    });
+  }
+  function processorRooms() { return use(db => (db.prepare("SELECT room FROM processor_routes WHERE account=? AND processor!='ruanruan'").all(config.accountId) as any[]).map(r => r.room)); }
+  function processorSend(processor: string, args: any) {
+    if (args.accountId !== config.accountId || !['message.send','message.sendAsset'].includes(args.action?.type) || typeof args.requestId !== 'string' || !args.requestId || args.requestId.length > 200) throw Error('INVALID_ARGUMENT');
+    const contact = config.contacts.find(c => c.kind === 'group' && c.username === args.roomId);
+    if (!contact) throw Error('ROOM_NOT_ASSIGNED');
+    const command: ProcessorCommand = { processorId: processor, roomId: args.roomId, routeRevision: args.routeRevision, requestId: args.requestId, expiresAt: args.expiresAt, causeEventIds: args.causeEventIds ?? [] };
+    if(args.action.type==='message.sendAsset'){
+      if(typeof args.action.assetId!=='string'||!Object.hasOwn(config.processorAssets??{},args.action.assetId)
+        ||Object.keys(args.action).some(k=>!['type','assetId'].includes(k)))throw Error('UNKNOWN_ASSET');
+      const asset=config.processorAssets![args.action.assetId];
+      if(asset.processorId!==processor||asset.roomId!==args.roomId)throw Error('ASSET_NOT_ASSIGNED');
+      if(!/\.(png|jpg|jpeg)$/i.test(asset.file))throw Error('INVALID_ASSET_FORMAT');
+      const d=enqueue({peerId:contact.peerId,clientId:gatewayClientId(command),kind:'image',file:asset.file,
+        expectedFileSha256:asset.sha256,context:'processor',profile:'control',processorCommand:command});
+      return {commandId:d.id,status:d.status};
+    }
+    const member = args.action.mentionMemberId ? contact.members?.find(m => m.username === args.action.mentionMemberId) : undefined;
+    if (args.action.mentionMemberId && !member) throw Error('UNKNOWN_MEMBER');
+    const d = enqueue({ peerId: contact.peerId, clientId: gatewayClientId(command), kind: 'text', text: args.action.text, context: 'processor', profile: 'control', processorCommand: command, mention: member ? { username: member.username, name: member.name } : null });
+    return { commandId: d.id, status: d.status };
+  }
+  return { processorCall,processorRoute,processorRooms,processorSend, path, deliveryByClient, incomingBatch, incoming, takeIncoming, finishIncoming, storedIncoming, mediaInfo, requestMedia, mediaRequests, finishMediaRequest, enqueue, getDelivery, claimDelivery, authorizeDelivery, cancelUnsent,
     assertUiAccess, activeDelivery, extendDelivery, receipt, reconcileReceipt, pendingReconciliation, holdSending, observation, observe, pause, resume, status };
 }

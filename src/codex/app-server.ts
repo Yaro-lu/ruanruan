@@ -89,7 +89,8 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     }) : events;
     const parsed = parseCodexOutput(outputEvents.join('\n'), '', 0);
     const failure = stalled ? 'Codex 长时间没有进展，已请求中止，请先核查原任务。' :
-      error ?? (cancelled ? '任务已停止；已完成的操作不会自动撤销。' : undefined);
+      timedOut ? 'Codex 调用超时；原任务未自动重跑。' :
+        error ?? (cancelled ? '任务已停止；已完成的操作不会自动撤销。' : undefined);
     resolveTurn({ compactions: parsed.compactions, inputTokens: parsed.inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, contextTokens, contextWindow, threadId,
       ...(usageEvents.length?tokenUsage(sumReportedUsage(usageEvents.map(value=>tokenUsage(value.last)))):{}),
       ...(usageEvents.length?{usageDetails:{source:'codex-app-server',scope:usageEvents.every(value=>value.total)?'reported_requests':'last_request',
@@ -226,7 +227,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
         send({ id: ++sequence, method: 'thread/name/set', params: { threadId, name: pendingTitle } });
         pendingTitle = undefined;
       }
-      if (p.turn.status === 'completed') finish(timedOut ? 'Codex 调用超时；原任务未自动重跑。' : undefined);
+      if (p.turn.status === 'completed') finish();
       else finish(p.turn.error?.message ?? (cancelled ? '任务已停止；已完成的操作不会自动撤销。' : `Codex 轮次状态：${p.turn.status}`));
     }
   });

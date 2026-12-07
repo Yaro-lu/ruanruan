@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'desktop'))
 spec=importlib.util.spec_from_file_location('database_operator',Path(__file__).resolve().parents[1]/'desktop/database_operator.py')
@@ -31,8 +31,8 @@ class TransportTests(unittest.TestCase):
         inspection.start();self.addCleanup(inspection.stop)
 
     def test_failed_mention_records_actual_ocr_scores_and_roster_before_cleanup(self):
-        member={'username':'ling','name':'🌸丁~'}
-        observed=[{'text':'丁~','score':.77,'box':[[20,20],[100,20],[100,40],[20,40]]},
+        member={'username':'ling','name':'🌸玲~'}
+        observed=[{'text':'玲~','score':.77,'box':[[20,20],[100,20],[100,40],[20,40]]},
                   {'text':'其他候选','score':.72,'box':[[20,60],[100,60],[100,80],[20,80]]}]
         reader=type('Reader',(),{'call':lambda *_:{'items':observed}})()
         with tempfile.TemporaryDirectory() as directory,patch.object(driver,'EXCHANGE',Path(directory)),\
@@ -45,7 +45,7 @@ class TransportTests(unittest.TestCase):
             evidence=recovery.call_args.kwargs['observations']
             self.assertEqual(evidence['ocrItems'],observed)
             self.assertEqual(evidence['members'],[member])
-            self.assertEqual(evidence['renderNames'],['🌸丁~'])
+            self.assertEqual(evidence['renderNames'],['🌸玲~'])
             self.assertTrue(evidence['beforeScreenshot'].endswith('mention-before-lease.png'))
             self.assertFalse(list(Path(directory).glob('mention-before-*.png')))
     def test_success_receipt_uses_database_proof_without_screenshot_or_invented_visual_evidence(self):
@@ -101,11 +101,11 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(driver.DesktopSecurityError):driver.deliver(None,{'uiLabel':'群'},{'id':'d','leaseId':'l','kind':'text','text':'hello'})
             control.assert_not_called();driver.review_failure.assert_not_called()
     def test_decorative_nickname_ocr_requires_a_unique_member_and_exact_native_chip(self):
-        name='demox12345ᯤ⁶ᴳ';member={'username':'wang','name':name,'mentionNames':[name]}
-        item={'text':'demox12345=6G','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
+        name='wangyh8216ᯤ⁶ᴳ';member={'username':'wang','name':name,'mentionNames':[name]}
+        item={'text':'wangyh8216=6G','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
         reader=type('Reader',(),{'call':lambda *_:{'items':[item]}})()
         cases=[([member],'@'+name+'\u2005',True),([member],'@someoneelse\u2005',False),
-            ([member,{'username':'other','name':'demox12345=6G'}],'@'+name+'\u2005',True),
+            ([member,{'username':'other','name':'wangyh8216=6G'}],'@'+name+'\u2005',True),
             (None,'@'+name+'\u2005',False)]
         for members,copied,accepted in cases:
             with self.subTest(members=members,copied=copied),tempfile.TemporaryDirectory() as directory,\
@@ -120,10 +120,10 @@ class TransportTests(unittest.TestCase):
         self.assertNotEqual(driver.mention_key('Alice'),driver.mention_key('Alice2'))
 
     def test_incomplete_decorative_suffix_can_locate_only_one_member_and_one_popup_row(self):
-        name='demox12345ᯤ⁶ᴳ';member={'username':'wang','name':name}
-        item={'text':'demox12345=6','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
+        name='wangyh8216ᯤ⁶ᴳ';member={'username':'wang','name':name}
+        item={'text':'wangyh8216=6','score':.95,'box':[[20,20],[100,20],[100,40],[20,40]]}
         for members,items,accepted in [([member],[item],True),
-            ([member,{'username':'other','name':'demox123450'}],[item],True),([member],[item,item],False)]:
+            ([member,{'username':'other','name':'wangyh82160'}],[item],True),([member],[item,item],False)]:
             with self.subTest(members=members,items=items),tempfile.TemporaryDirectory() as directory,\
                  patch.object(driver,'EXCHANGE',Path(directory)),patch.object(driver.time,'sleep'),\
                  patch.object(driver,'control',side_effect=lambda action,args:{'text':'@'+name+'\u2005'} if action in ('read_composer','append_composer') else {'screenshot':'screen'}) as control:
@@ -165,15 +165,15 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(sum(step['action']=='click' for step in steps),2,'Only baseline dismissal and editor focus are allowed')
 
     def test_short_mixed_script_popup_keeps_stable_identity_when_ocr_omits_one_latin_character(self):
-        member={'username':'fixture-user7','name':'小Q'}
+        member={'username':'citysky9420','name':'小J'}
         # Captured from the saved recovery screenshot, without another UI action.
         item={'text':'小','score':.9999234676361084,'box':[[248,393],[275,393],[275,411],[248,411]]}
         self.assertTrue(driver.mention_candidate([item],member,[member])['requiresChipCheck'])
         roster=[member,{'username':'other','name':'小潘'},{'username':'third','name':'小西师傅'}]
         self.assertTrue(driver.mention_candidate([item],member,roster)['requiresChipCheck'])
         for roster,items in [
-            ([member,{'username':'other','name':'小Q'}],[{**item,'text':'小Q'}]),
-            ([member,{'username':'other','name':'小Q'}],[item]),
+            ([member,{'username':'other','name':'小J'}],[{**item,'text':'小J'}]),
+            ([member,{'username':'other','name':'小J'}],[item]),
             ([member],[item,item]),
         ]:
             with self.subTest(roster=roster,items=items),self.assertRaisesRegex(RuntimeError,'missing or ambiguous'):
@@ -182,10 +182,10 @@ class TransportTests(unittest.TestCase):
             self.assertTrue(driver.mention_candidate([observed],member,[member])['exactNativeName'])
 
     def test_short_name_ocr_fallback_still_requires_the_complete_selected_native_chip(self):
-        member={'username':'fixture-user7','name':'小Q'}
+        member={'username':'citysky9420','name':'小J'}
         item={'text':'小','score':.9999,'box':[[248,393],[275,393],[275,411],[248,411]]}
         roster=[member,{'username':'other','name':'小潘'},{'username':'third','name':'小西师傅'}]
-        for copied,accepted in [('@小Q\u2005',True),('@小\u2005',False),('@小潘\u2005',False),('@小潘\u2005手工修改',False)]:
+        for copied,accepted in [('@小J\u2005',True),('@小\u2005',False),('@小潘\u2005',False),('@小潘\u2005手工修改',False)]:
             with self.subTest(copied=copied),tempfile.TemporaryDirectory() as directory,\
                  patch.object(driver,'EXCHANGE',Path(directory)),patch.object(driver.time,'sleep'),\
                  patch.object(driver,'control',side_effect=lambda action,args:{'text':copied} if action=='read_composer' else {'screenshot':'screen'}):
@@ -201,11 +201,11 @@ class TransportTests(unittest.TestCase):
 
     def test_unreadable_unicode_rows_require_exact_native_chip_and_unique_full_name(self):
         separator=chr(0x2005)
-        names=['🌸丁~','🚬ঞৣঁ᭄俗人💰爱财ঞৣ᭄','👩🏽‍💻','𝓐𝓵𝓲𝓬𝓮⁶ᴳ','Á小鱼','💫⭐️']
+        names=['🌸玲~','🚬ঞৣঁ᭄俗人💰爱财ঞৣ᭄','👩🏽‍💻','𝓐𝓵𝓲𝓬𝓮⁶ᴳ','Á小鱼','💫⭐️']
         box=[[20,20],[100,20],[100,40],[20,40]]
         for name in names:
             member={'username':'target','name':name}
-            roster=[member,{'username':'other','name':'🍁丁~' if name=='🌸丁~' else '其他人'}]
+            roster=[member,{'username':'other','name':'🍁玲~' if name=='🌸玲~' else '其他人'}]
             cases=[(separator+'@'+name+separator,True),('@'+name,False),('@'+name+'    ',False),
                    ('@'+name+separator+'手工修改',False),('@'+roster[1]['name']+separator,False)]
             for copied,accepted in cases:
@@ -224,11 +224,11 @@ class TransportTests(unittest.TestCase):
                     self.assertFalse(any(c.args[0]=='key' and c.args[1]['key']=='Return' for c in control.call_args_list))
 
     def test_raw_native_name_can_distinguish_symbols_but_duplicate_full_names_cannot(self):
-        member={'username':'target','name':'🌸丁~'}
-        item={'text':'丁','score':.01,'box':[[20,20],[100,20],[100,40],[20,40]]}
-        self.assertTrue(driver.mention_candidate([item],member,[member,{'username':'other','name':'🍁丁~'}])['exactNativeName'])
-        for roster,items in [([member,{'username':'other','name':'🌸丁~'}],[item]),
-                ([member,{'username':'other','name':'别的名字','mentionNames':['🌸丁~']}],[item]),
+        member={'username':'target','name':'🌸玲~'}
+        item={'text':'玲','score':.01,'box':[[20,20],[100,20],[100,40],[20,40]]}
+        self.assertTrue(driver.mention_candidate([item],member,[member,{'username':'other','name':'🍁玲~'}])['exactNativeName'])
+        for roster,items in [([member,{'username':'other','name':'🌸玲~'}],[item]),
+                ([member,{'username':'other','name':'别的名字','mentionNames':['🌸玲~']}],[item]),
                 ([member],[item,item]),([member],[]),([member],[{**item,'box':[[0,0]]*4}])]:
             with self.subTest(roster=roster,items=items),self.assertRaises(RuntimeError):
                 driver.mention_candidate(items,member,roster)
@@ -354,10 +354,25 @@ class TransportTests(unittest.TestCase):
         for web,group in [('搜索网络结果','群聊'),('Internet search results','Group Chats')]:
             class Reader:
                 def call(self,*args):return {'items':[item(web,0),item('离线测试群',40),item(group,180),item('离线测试群',220)]}
-            with self.subTest(group=group),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
+            with self.subTest(group=group),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control',return_value={'clicked':True}) as control:
                 driver.ensure_owner(Reader(),{'uiLabel':'离线测试群','kind':'group'},'lease')
                 action,args=control.call_args.args
                 self.assertEqual(action,'click');self.assertEqual(args['y'],374)
+
+    def test_group_search_rechecks_local_row_if_online_suggestions_move_it(self):
+        def item(text,y):return {'text':text,'score':.99,'box':[[20,y],[120,y],[120,y+20],[20,y+20]]}
+        screen={'ownerVisible':False,'geometry':{'X':0,'Y':0,'WIDTH':880,'HEIGHT':640}}
+        reader=Mock()
+        reader.call.side_effect=[{'items':[item('群聊',10),item('离线测试群',40)]},
+                                 {'items':[item('搜索网络结果',0),item('离线测试群',40),item('群聊',180),item('离线测试群',220)]}]
+        with patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),\
+             patch.object(driver,'control_sequence'),patch.object(driver,'capture_screen') as capture,\
+             patch.object(driver,'control',side_effect=[{'clicked':False},{'clicked':True}]) as control:
+            result=driver.ensure_owner(reader,{'uiLabel':'离线测试群','kind':'group'},'lease')
+        self.assertTrue(result['ownerVisible'])
+        self.assertEqual([call.args[1]['y'] for call in control.call_args_list],[130,310])
+        self.assertEqual([call.args[1]['searchRegion'] for call in control.call_args_list],[[60,80,300,51],[60,80,300,231]])
+        capture.assert_called_once()
 
     def test_internal_group_id_is_not_used_as_a_gui_search_query(self):
         with patch.object(driver,'control') as control,patch.object(driver,'view') as view:
@@ -366,28 +381,28 @@ class TransportTests(unittest.TestCase):
             control.assert_not_called();view.assert_not_called()
 
     def test_group_title_ocr_omissions_and_search_ellipsis_require_one_known_room(self):
-        label='测试员-乙、🌸丁~'
+        label='漫步者-徐、🌸玲~'
         target={'kind':'group','username':'room@chatroom','uiLabel':label}
         with tempfile.TemporaryDirectory() as directory:
             config=Path(directory)/'bridge.json'
             config.write_text(json.dumps({'contacts':[target]}))
             with patch.object(driver,'BRIDGE_CONFIG',config):
-                self.assertTrue(driver.conversation_label_matches('测试员-乙、丁~(3)',target))
-                self.assertTrue(driver.conversation_label_matches('测试员-乙、…',target,search=True))
-                self.assertFalse(driver.conversation_label_matches('测试员-乙、…',target))
-                self.assertFalse(driver.conversation_label_matches('测试员-乙、其他人',target,search=True))
-                config.write_text(json.dumps({'contacts':[target,{**target,'username':'other@chatroom','uiLabel':'测试员-乙、🍁丁~'}]}))
-                self.assertFalse(driver.conversation_label_matches('测试员-乙、丁~(3)',target))
-                self.assertFalse(driver.conversation_label_matches('测试员-乙、…',target,search=True))
+                self.assertTrue(driver.conversation_label_matches('漫步者-徐、玲~(3)',target))
+                self.assertTrue(driver.conversation_label_matches('漫步者-徐、…',target,search=True))
+                self.assertFalse(driver.conversation_label_matches('漫步者-徐、…',target))
+                self.assertFalse(driver.conversation_label_matches('漫步者-徐、其他人',target,search=True))
+                config.write_text(json.dumps({'contacts':[target,{**target,'username':'other@chatroom','uiLabel':'漫步者-徐、🍁玲~'}]}))
+                self.assertFalse(driver.conversation_label_matches('漫步者-徐、玲~(3)',target))
+                self.assertFalse(driver.conversation_label_matches('漫步者-徐、…',target,search=True))
 
     def test_unnamed_group_search_opens_unique_truncated_local_result_then_checks_full_title(self):
         def item(text,y):return {'text':text,'score':.99,'box':[[20,y],[280,y],[280,y+20],[20,y+20]]}
-        target={'kind':'group','username':'room@chatroom','uiLabel':'测试员-乙、🌸丁~'}
-        reader=type('Reader',(),{'call':lambda *_:{'items':[item('搜索网络结果',0),item(target['uiLabel'],40),item('群聊',100),item('测试员-乙、…',140)]}})()
+        target={'kind':'group','username':'room@chatroom','uiLabel':'漫步者-徐、🌸玲~'}
+        reader=type('Reader',(),{'call':lambda *_:{'items':[item('搜索网络结果',0),item(target['uiLabel'],40),item('群聊',100),item('漫步者-徐、…',140)]}})()
         screen={'ownerVisible':False,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640}}
         with tempfile.TemporaryDirectory() as directory:
             config=Path(directory)/'bridge.json';config.write_text(json.dumps({'contacts':[target]}))
-            with patch.object(driver,'BRIDGE_CONFIG',config),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
+            with patch.object(driver,'BRIDGE_CONFIG',config),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control',return_value={'clicked':True}) as control:
                 driver.ensure_owner(reader,target,'lease')
                 self.assertEqual(control.call_args.args[1]['y'],294)
                 self.assertIn({'action':'paste_text','text':target['uiLabel']},control.call_args_list[0].args[1]['steps'])
@@ -398,7 +413,7 @@ class TransportTests(unittest.TestCase):
         for contact,web in [('联系人','搜索网络结果'),('Contacts','Internet search results')]:
             class Reader:
                 def call(self,*args):return {'items':[item(contact,0),item('管理者_fixture_owner',48),item(web,99),item('管理者_fixture_owner',129)]}
-            with self.subTest(contact=contact),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control') as control:
+            with self.subTest(contact=contact),patch.object(driver,'view',side_effect=[screen,{**screen,'ownerVisible':True}]),patch.object(driver,'control',return_value={'clicked':True}) as control:
                 driver.ensure_owner(Reader(),{'uiLabel':'管理者_fixture_owner'},'lease')
                 action,args=control.call_args.args
                 self.assertEqual(action,'click');self.assertEqual(args['y'],202)
@@ -488,16 +503,43 @@ class IndependentReceiverTests(unittest.TestCase):
 
 
 class GroupDraftRegressionTests(unittest.TestCase):
+    def test_moving_history_label_does_not_hide_the_editor_anchored_picker_row(self):
+        member={'username':'target','name':'测试成员-钓友'}
+        def item(top):return {'text':member['name'],'score':.99,'box':[[250,top],[390,top],[390,top+18],[250,top+18]]}
+        history=item(206);picker=item(394)
+        chosen=driver.mention_candidate([history,picker],member,[member],popup_bottom=420)
+        self.assertEqual(chosen['box'],picker['box']);self.assertTrue(chosen['exactNativeName'])
+        for items,roster in [([history,item(260)],[member]),([picker,picker],[member]),
+            ([history,picker],[member,{'username':'other','name':member['name']}])]:
+            with self.subTest(items=items,roster=roster),self.assertRaises(RuntimeError):
+                driver.mention_candidate(items,member,roster,popup_bottom=420)
+
+    def test_anchored_picker_requires_exact_native_chip_even_when_verification_is_disabled(self):
+        member={'username':'target','name':'测试成员-钓友'}
+        items=[{'text':member['name'],'score':.99,'box':[[250,y],[390,y],[390,y+18],[250,y+18]]} for y in (206,394)]
+        for copied,accepted in [('@'+member['name']+'\u2005',True),('@'+member['name'],False),
+            ('@'+member['name']+' ',False),('@另一个人\u2005',False)]:
+            with self.subTest(copied=copied),tempfile.TemporaryDirectory() as directory,\
+                patch.object(driver,'EXCHANGE',Path(directory)),patch.object(driver.time,'sleep'),\
+                patch.object(driver,'control',side_effect=lambda action,args:{'text':copied} if action=='read_composer' else {'screenshot':'screen'}) as control:
+                reader=type('Reader',(),{'call':lambda *_:{'items':items}})()
+                current={'screen':'fixture','geometry':{'X':0,'Y':0,'WIDTH':880,'HEIGHT':640}}
+                if accepted:self.assertEqual(driver.select_mention(reader,current,member,'lease',members=[member],verify=False),copied)
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'could not be confirmed'):
+                        driver.select_mention(reader,current,member,'lease',members=[member],verify=False)
+                self.assertFalse(any(c.args[0]=='key' and c.args[1]['key']=='Return' for c in control.call_args_list))
+
     def test_ellipsized_chinese_picker_label_requires_unique_identity_and_full_native_chip(self):
-        name='测试员-蓝水笔-练习-纸夹样本-乙'
+        name='漫步者-飞利浦-联想-惠普影音-徐'
         member={'username':'target','name':name}
         box=[[20,20],[180,20],[180,40],[20,40]]
         for label,members,copied,accepted in [
-            ('测试员-蓝水笔-练...',[member],'@'+name+'\u2005',True),
-            ('测试员-蓝水笔-练…',[member],'@'+name+'\u2005',True),
-            ('测试员-蓝水笔-练...',[member,{'username':'other','name':'测试员-蓝水笔-练习-另一个人'}],'@'+name+'\u2005',True),
-            ('测试员-蓝水笔-练...',[member],'@另一个人\u2005',False),
-            ('测试员-蓝水笔-练',[member],'@'+name+'\u2005',True),
+            ('漫步者-飞利浦-联...',[member],'@'+name+'\u2005',True),
+            ('漫步者-飞利浦-联…',[member],'@'+name+'\u2005',True),
+            ('漫步者-飞利浦-联...',[member,{'username':'other','name':'漫步者-飞利浦-联想-另一个人'}],'@'+name+'\u2005',True),
+            ('漫步者-飞利浦-联...',[member],'@另一个人\u2005',False),
+            ('漫步者-飞利浦-联',[member],'@'+name+'\u2005',True),
             ('漫步...',[member],'@'+name+'\u2005',True),
         ]:
             with self.subTest(label=label,members=members,copied=copied),tempfile.TemporaryDirectory() as directory,\
@@ -561,16 +603,16 @@ class GroupDraftRegressionTests(unittest.TestCase):
         screen={'ownerVisible':True,'geometry':{'X':72,'Y':64,'WIDTH':880,'HEIGHT':640},'sendButtons':[(907,673)]}
         requested={'username':'alice','name':'Old long name'}
         for username,accepted in [('alice',True),('bob',False)]:
-            mention={'username':username,'name':'小Q'};roster=[mention]
+            mention={'username':username,'name':'小J'};roster=[mention]
             class Reader:
                 def call(self,method,*_):
-                    if method=='prepare':return {'mention':mention,'mentionNames':['小Q'],'mentionMembers':roster}
+                    if method=='prepare':return {'mention':mention,'mentionNames':['小J'],'mentionMembers':roster}
                     if method=='verify':return {'database':{'serverId':'123'}}
                     return {'enabled':True}
             with self.subTest(username=username),patch.object(driver,'ensure_owner',return_value=screen),\
                  patch.object(driver,'compose_is_empty',return_value=True),patch.object(driver,'view',return_value=screen),\
                  patch.object(driver,'select_mention') as select,patch.object(driver,'bridge_call',return_value={}),\
-                 patch.object(driver,'control',side_effect=lambda action,args:{'text':'@小Q\u2005hello'} if action=='append_composer' else {'screenshot':'screen'}) as control:
+                 patch.object(driver,'control',side_effect=lambda action,args:{'text':'@小J\u2005hello'} if action=='append_composer' else {'screenshot':'screen'}) as control:
                 self.assertEqual(driver.deliver(Reader(),{'uiLabel':'群','kind':'group'},
                     {'id':'d','leaseId':'l','kind':'text','text':'hello','mention':requested}),accepted)
                 if accepted:

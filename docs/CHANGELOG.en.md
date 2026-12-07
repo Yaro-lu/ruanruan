@@ -2,6 +2,15 @@
 
 [简体中文](../CHANGELOG.md) | **English**
 
+## V1.2.2 — 2026-12-07
+
+- Fix group-title parentheses matching, native mention selection, same-title WeChat windows and review timeout classification.
+- Align generation and review on conversational premises while preserving the persona core and ordinary corrections.
+- Add optional per-group processor access and Moments comment support.
+- Keep future notes in [the unified update document](UPDATES.md). The host records automatic repairs after validated deployment, with task deduplication; manual changes follow the same journal.
+
+See [V1.2.2 notes, validation and upgrade steps](UPDATES.md#v122--2026-12-07).
+
 ## V1.2.1 — 2026-11-30
 
 - Added a resumable Linux installation wizard and verified model switching.

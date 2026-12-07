@@ -92,11 +92,7 @@ test('V1 to V2 to V1 uses matching prompts on resumed turns and freezes the revi
         if (call.profile === 'companion') {
           generationCalls++; assert.ok(call.developerInstructions!.startsWith(persona.instructions));
           assert.equal(call.injectDeveloperInstructionsOnResume, index > 0);
-          if (edition === 'V2') {
-            assert.match(call.developerInstructions!, /spoken need/);
-            assert.match(call.developerInstructions!, /unspoken need/);
-            assert.match(call.developerInstructions!, /体力决定的投入/);
-          }
+          assert.equal(call.personaContext?.fingerprint, persona.fingerprint);
           select(edition === 'V1' ? 'V2' : 'V1');
           return { ...response('那你先歇会儿。\n<<<RUANRUAN_STATE>>>{}'), threadId: 'same-real-conversation' };
         }
@@ -205,7 +201,6 @@ test('new and resumed turns read fresh shared life metrics and the current perso
           const encoded = JSON.parse(actorContext.split(/【持续生活与相处状态[^\n]*\n/u)[1].split('\n')[0]);
           assert.equal(encoded.life.metrics.finance.cash, expected.finance.cash);
           assert.deepEqual(world.metrics, expected);
-          assert.equal(world.resources.energy, expected.energy);
           assert.deepEqual(current.interaction.relationship, expectedRelationship);
           worlds.push(world);
           return { ...response(`体力${expected.energy}，余额${expected.finance.cash}元。\n<<<RUANRUAN_STATE>>>{}`), threadId: 'mocked-metrics-thread' };

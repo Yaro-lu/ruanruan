@@ -442,18 +442,23 @@ class ReaderTests(unittest.TestCase):
             refresh_contact_metadata=Mock(side_effect=lambda **_:setattr(r.db,'_last_contact_refresh',10)),
             _db=lambda _:Path('/fixture/contact.db'),_contact_by_username={'owner':owner,'room@chatroom':group,'alice':member},
             _chat_rooms={'room@chatroom':room},get_contact_in_room=lambda *_:member)
-        with patch.object(reader_module.time,'time',return_value=1000):r.refresh_routes()
+        with patch.object(reader_module.time,'time',return_value=1000),patch.object(reader_module.time,'monotonic',return_value=10):r.refresh_routes()
         route=r._routes_by_username['room@chatroom'];self.assertEqual(route['rosterObservedAt'],1_000_000)
-        with patch.object(reader_module.time,'time',return_value=1005):r.refresh_routes()
+        with patch.object(reader_module.time,'time',return_value=1005),patch.object(reader_module.time,'monotonic',return_value=15):r.refresh_routes()
         self.assertEqual(route['rosterObservedAt'],1_000_000,'cached metadata does not refresh authorization')
         r.db.refresh_contact_metadata.side_effect=lambda **_:setattr(r.db,'_last_contact_refresh',20)
-        with patch.object(reader_module.time,'time',return_value=1010):r.refresh_routes()
+        with patch.object(reader_module.time,'time',return_value=1010),patch.object(reader_module.time,'monotonic',return_value=20):r.refresh_routes()
         self.assertIs(r._routes_by_username['room@chatroom'],route,'same roster need not rebuild routes')
         self.assertEqual(route['rosterObservedAt'],1_010_000)
         r.db._db=lambda _:None
         r.db.refresh_contact_metadata.side_effect=lambda **_:setattr(r.db,'_last_contact_refresh',30)
-        with patch.object(reader_module.time,'time',return_value=1020):r.refresh_routes()
+        with patch.object(reader_module.time,'time',return_value=1020),patch.object(reader_module.time,'monotonic',return_value=30):r.refresh_routes()
         self.assertEqual(route['rosterObservedAt'],1_010_000,'missing source cannot prolong a stale roster')
+        r.db._db=lambda _:Path('/fixture/contact.db')
+        r.db._last_contact_refresh=40
+        r.db.refresh_contact_metadata.side_effect=None
+        with patch.object(reader_module.time,'time',return_value=1032),patch.object(reader_module.time,'monotonic',return_value=42):r.refresh_routes()
+        self.assertEqual(route['rosterObservedAt'],1_030_000,'refresh completed before polling keeps its actual capture time')
 
     def test_group_without_decoded_member_table_has_no_freshness_claim(self):
         r=reader_module.Reader();r._roster_observed_at=1000
@@ -599,5 +604,10 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(result['events'][-1]['contextOnly'])
         self.assertEqual(r.watermarks['room@chatroom:message/message_0.db'],4)
         self.assertEqual(r.poll()['events'],[])
+        r.watermarks.clear()
+        self.assertEqual(r.poll(pauseGroups=True)['events'],[])
+        resumed=r.poll(pauseGroups=True,continuousRoomIds=['room@chatroom'])
+        self.assertEqual(len(resumed['events']),4)
+        self.assertEqual(r.poll(pauseGroups=True,continuousRoomIds=['room@chatroom'])['events'],[])
 
 if __name__=='__main__':unittest.main()

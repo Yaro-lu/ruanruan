@@ -10,6 +10,8 @@ import { createInterface } from 'node:readline';
 export async function desktopCommand(action: string, args: any = {}, config = loadDesktopConfig()) {
   const store = createDesktopStore(config);
   switch (action) {
+    case 'processor-route': return store.processorRoute(args.roomId,args.processorId,args.expectedRevision);
+    case 'processor-rooms': return {rooms:store.processorRooms()};
     case 'status': return store.status();
     case 'observation': return { checkpoint: store.observation() ?? null };
     case 'observe': return store.observe(args);
@@ -24,7 +26,7 @@ export async function desktopCommand(action: string, args: any = {}, config = lo
     case 'incoming-batch': return {accepted:store.incomingBatch(args.messages)};
     case 'media-requests': return {sources:store.mediaRequests()};
     case 'media-request-finished': store.finishMediaRequest(args.source);return {finished:true};
-    case 'sync-identities': return {people:syncDesktopIdentities(config).list().length};
+    case 'sync-identities': return {people:syncDesktopIdentities(config,args.peerIds).list().length};
     case 'receipt': return store.receipt(args);
     case 'ui-access': store.assertUiAccess(args.leaseId); return { allowed: true };
     case 'next-delivery': {

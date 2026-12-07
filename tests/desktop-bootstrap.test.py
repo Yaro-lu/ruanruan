@@ -34,12 +34,20 @@ class BootstrapTests(unittest.TestCase):
         self.reader=Mock();self.reader.call.side_effect=lambda *a,**kw:copy.deepcopy(self.result)
         for name,value in [('DATA',self.data),('STATE',self.state),('BRIDGE_CONFIG',self.config)]:
             handle=patch.object(driver,name,value);handle.start();self.addCleanup(handle.stop)
+        def route_query(action,args):
+            self.assertEqual((action,args),('processor-rooms',{}))
+            return {'rooms':['managed-room@chatroom']}
+        handle=patch.object(driver,'bridge_call',side_effect=route_query)
+        handle.start();self.addCleanup(handle.stop)
 
     def test_first_prepare_keeps_bridge_disabled_and_defers_group_background(self):
         settings_path=self.data/'database.json';settings_path.write_text(json.dumps(self.settings))
         def bridge(action,args):
             if action=='status':return {'receivePaused':False}
             if action=='sync-identities':return {}
+            if action=='processor-rooms':
+                self.assertEqual(args,{})
+                return {'rooms':['managed-room@chatroom']}
             raise AssertionError('Preparation must not enter incoming/sending: '+action)
         vision=Mock()
         with patch.object(driver,'SETTINGS',settings_path),patch.object(sys,'argv',['database_operator.py','--prepare']),\

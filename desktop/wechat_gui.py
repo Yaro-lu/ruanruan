@@ -91,6 +91,24 @@ def screenshot():
     return str(SCREENSHOT)
 
 
+def _click_from_search_snapshot(x, y, region):
+    code = '''import json,subprocess,sys
+from PIL import Image,ImageChops,ImageGrab
+x,y,left,top,width,height=json.load(sys.stdin)
+box=(left,top,left+width,top+height)
+with Image.open('/exchange/desktop.png') as original:
+    expected=original.crop(box).convert('RGB')
+current=ImageGrab.grab(bbox=box,xdisplay=':1').convert('RGB')
+matched=ImageChops.difference(current,expected).getbbox() is None
+if matched:
+    subprocess.run(['xdotool','mousemove',str(x),str(y),'click','1'],check=True,timeout=5)
+print(json.dumps({'clicked':matched}))
+'''
+    command = ['docker', 'exec', '-i', '-u', 'abc', '-e', 'DISPLAY=:1', CONTAINER,
+               '/lsiopy/bin/python3', '-c', code]
+    return json.loads(run(command, json.dumps([x,y,*region]).encode()))
+
+
 class BridgeClient:
     def __init__(self):
         if not BRIDGE_CLI.is_file():raise RuntimeError('Desktop interface build missing')
@@ -382,6 +400,14 @@ print(json.dumps(result,ensure_ascii=False))
                 title = run(BASE + ['xdotool', 'getwindowfocus', 'getwindowname']).decode().strip()
                 if not re.search(r'保存|另存|Save', title, re.I):
                     raise RuntimeError('The compose/send area requires an authorized delivery lease')
+            region = args.get('searchRegion')
+            if region is not None:
+                if not args.get('leaseId') or button != 1 or count != 1 or not isinstance(region, list) or len(region) != 4 or any(type(v) is not int for v in region):
+                    raise ValueError('Verified search clicks require a delivery lease and a screenshot region')
+                left, top, width, height = region
+                if not (0 <= left <= x < left+width <= 16384 and 0 <= top <= y < top+height <= 16384):
+                    raise ValueError('Search click is outside its verified screenshot region')
+                return _click_from_search_snapshot(x,y,region)
             run(BASE + ['xdotool', 'mousemove', '--sync', str(x), str(y), 'click', '--repeat', str(count), str(button)])
         elif action == 'key':
             key = args['key']

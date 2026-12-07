@@ -16,6 +16,7 @@ export interface DesktopContact {
   members?: {username:string;name:string;mentionNames?:string[];profile?:ContactProfile}[];
   /** Successful read of this room's current member table, in Unix milliseconds. */
   rosterObservedAt?: number;
+  rosterComplete?: boolean;
 }
 export interface DesktopConfig {
   version: 1;
@@ -28,6 +29,7 @@ export interface DesktopConfig {
   database?: { accountDirectory: string; selfUsername: string; ownerUsername: string };
   multiUser?: boolean;
   identityDirectory?:string;
+  processorAssets?: Record<string, { processorId: string; roomId: string; file: string; sha256: string }>;
 }
 export function desktopConfigPath() {
   return process.env.WCB_DESKTOP_CONFIG || join(DESKTOP_DIR, 'bridge.json');
@@ -53,6 +55,14 @@ export function parseDesktopConfig(value: unknown): DesktopConfig {
     peers.add(c.peerId); labels.set(c.uiLabel,c.username??c.peerId);
   }
   if (v.enabled && (!v.ownerPeerId || !peers.has(v.ownerPeerId))) throw new Error('Bind the desktop owner before enabling');
+  if(v.processorAssets){
+    if(typeof v.processorAssets!=='object'||Array.isArray(v.processorAssets))throw Error('Invalid processor assets');
+    for(const [id,asset] of Object.entries(v.processorAssets)){
+      if(!/^[a-zA-Z0-9_-]{1,100}$/.test(id)||!asset||!isAbsolute(asset.file)
+        ||!/^[a-f0-9]{64}$/.test(asset.sha256)||!/^[a-z][a-z0-9-]{0,63}$/.test(asset.processorId)
+        ||!v.contacts.some(c=>c.kind==='group'&&c.username===asset.roomId))throw Error('Invalid processor asset binding');
+    }
+  }
   for (const path of [v.exchangeDirectory, v.queueDirectory,...(v.identityDirectory?[v.identityDirectory]:[])]) {
     if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Desktop directories must be absolute paths');
   }

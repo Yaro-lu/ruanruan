@@ -63,7 +63,7 @@ class ReaderSchedulingTests(unittest.TestCase):
              patch.object(driver,'bridge_call') as bridge:
             self.assertEqual(driver.ingest(Reader(),{}),1)
             self.assertEqual(calls,['poll']);accept.assert_called_once_with(events,{})
-            bridge.assert_not_called()
+            bridge.assert_called_once_with('processor-rooms', {})
             self.assertIn('new-message',(Path(directory)/'cursor.json').read_text())
 
     def test_one_requested_media_per_pass_leaves_other_requests_pending(self):

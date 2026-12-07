@@ -12,10 +12,12 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import wechat_gui
 from wechat_gui import DATA, EXCHANGE, BASE, control, run, bridge_call, ui_session
 from database_operator import PrivateReader, DesktopSecurityError, alert, save_json
 from security_notify import detect_notice
@@ -25,8 +27,12 @@ class MomentsNotSent(RuntimeError):
     """The client explicitly rejected this post; it is not a send receipt."""
 
 
+class MomentsScreenTimeout(RuntimeError):
+    """A visible screen transition did not settle within the wait."""
+
+
 def normalized(text):
-    return ''.join(str(text).split())
+    return ''.join(unicodedata.normalize('NFKC',str(text)).split())
 
 
 def center(item):
@@ -97,11 +103,14 @@ class MomentsUI:
         self.composing=False
         self.geometry=None
         self.last_screen=None
+        self.timeline_before=None
 
     def windows(self):
         windows={}
+        native_main={identifier for identifier,state in wechat_gui.native_window_states() if state=='Normal'}
         for window in control('windows',{})['windows']:
             if window['title'] not in ('微信','朋友圈','选择文件'):continue
+            if window['title']=='微信' and window['id'] not in native_main:continue
             raw=run(BASE+['xdotool','getwindowgeometry','--shell',window['id']]).decode()
             g={k:int(v) for k,v in (line.split('=',1) for line in raw.splitlines() if '=' in line)
                if k in ('X','Y','WIDTH','HEIGHT')}
@@ -147,7 +156,7 @@ class MomentsUI:
         while True:
             observed=self.observe(label)
             if predicate(observed):return observed
-            if time.monotonic()>=deadline:raise RuntimeError('Expected Moments screen was not visible: '+label)
+            if time.monotonic()>=deadline:raise MomentsScreenTimeout('Expected Moments screen was not visible: '+label)
             time.sleep(.4)
 
     def prepare(self,text,images):
@@ -156,17 +165,8 @@ class MomentsUI:
             # file before opening a dialog; no partial image selection is accepted.
             run(BASE+['/lsiopy/bin/python3','-c',
                 'from PIL import Image; import sys\nfor p in sys.argv[1:]:\n with Image.open(p) as im: im.verify()',*images])
-        before=self.observe('before')
-        if '朋友圈' in before['windows'] or '选择文件' in before['windows']:
-            raise RuntimeError('An existing Moments window or file dialog is open; its draft was preserved')
-        main=before['windows'].get('微信')
-        if not main or main['WIDTH']<800 or main['HEIGHT']<600:
-            raise RuntimeError('Logged-in WeChat chat window is unavailable')
-        control('click',{'x':main['X']+31,'y':main['Y']+259,'capture':False})
-        opened=self.wait_for(lambda o:'朋友圈' in o['windows'],'opened')
-        self.owned=True
-        self.geometry=g=opened['windows']['朋友圈']
-        if g['WIDTH']<400 or g['HEIGHT']<500:raise RuntimeError('Moments window is too small')
+        self.open_timeline()
+        g=self.geometry
         # The camera is in the observed top toolbar, relative to the actual window.
         control('click',{'x':g['X']+66,'y':g['Y']+24,'button':1 if images else 3,'capture':False})
         if images:
@@ -181,6 +181,36 @@ class MomentsUI:
         else:
             menu=self.wait_for(lambda o:self.find(o,'发表文字',g),'text-menu')
             self.click_label(menu,'发表文字',g)
+        return self.fill_caption(text,g)
+
+    def open_timeline(self):
+        before=self.observe('before')
+        if '朋友圈' in before['windows'] or '选择文件' in before['windows']:
+            raise RuntimeError('An existing Moments window or file dialog is open; its draft was preserved')
+        main=before['windows'].get('微信')
+        if not main or main['WIDTH']<800 or main['HEIGHT']<600:
+            raise RuntimeError('Logged-in WeChat chat window is unavailable')
+        run(BASE+['xdotool','windowactivate','--sync',main['id']])
+        focused=self.observe('main-focused')
+        if focused['windows'].get('微信') != main:
+            raise RuntimeError('WeChat main window changed before opening Moments')
+        control('click',{'x':main['X']+31,'y':main['Y']+259,'capture':False})
+        opened=self.wait_for(lambda o:'朋友圈' in o['windows'],'opened')
+        self.owned=True
+        self.geometry=g=opened['windows']['朋友圈']
+        if g['WIDTH']<400 or g['HEIGHT']<500:raise RuntimeError('Moments window is too small')
+        run(BASE+['xdotool','windowactivate','--sync',g['id']])
+        time.sleep(.25)
+        self.timeline_before=self.observe('timeline')
+        return self.timeline_before
+
+    def scroll_timeline(self,count=3):
+        g=self.geometry
+        run(BASE+['xdotool','mousemove',str(g['X']+g['WIDTH']//2),str(g['Y']+g['HEIGHT']-52)])
+        control('scroll',{'direction':'down','count':count,'capture':False})
+        time.sleep(.25)
+
+    def fill_caption(self,text,g):
         editor=self.wait_for(lambda o:self.find(o,'谁可以看',g) and self.find(o,'发表',g),'editor')
         placeholder=self.find(editor,'这一刻的想法',g,prefix=True)
         if not placeholder:raise RuntimeError('An existing Moments draft was preserved; empty editor expected')
@@ -206,30 +236,64 @@ class MomentsUI:
             raise RuntimeError('Publish button is not enabled')
         return final
 
+    def own_caption(self,observed,text):
+        g=observed['windows'].get('朋友圈')
+        if not g or self.find(observed,'谁可以看',g):return None
+        expected=normalized(text)[:60]
+        if not expected:return None
+        rows=[item for item in observed['items'] if item.get('score',1)>=.65
+              and g['X']+60<=center(item)[0]<=g['X']+g['WIDTH']-10
+              and g['Y']+49<=center(item)[1]<=g['Y']+g['HEIGHT']]
+        rows.sort(key=lambda item:(round(center(item)[1]/6),center(item)[0]))
+        # The feed can scroll after posting. Anchor the caption to its author,
+        # not to a fixed position below the cover or to author text elsewhere.
+        for i,author in enumerate(rows):
+            if normalized(author['text'])!='阮阮' or center(author)[0]>g['X']+180:continue
+            left=min(p[0] for p in author['box'])
+            previous_y=center(author)[1]
+            joined=''
+            for row in rows[i+1:]:
+                y=center(row)[1]
+                if y-previous_y>36:break
+                if abs(min(p[0] for p in row['box'])-left)>22:continue
+                joined+=normalized(row['text'])
+                if joined.startswith(expected):return author,row
+                if not expected.startswith(joined):break
+                previous_y=y
+        return None
+
     def publish(self,draft,text):
         self.click_label(draft,'发表',self.geometry)
-        # A UI receipt, not a fabricated Moments server ID or reader DB receipt.
-        g=self.geometry
-        expected=normalized(text)[:60]
+        already_visible=bool(self.timeline_before and self.own_caption(self.timeline_before,text))
+        candidate_seen=False
+        rejection=None
+        settled=0
+        checked_warning=False
+
         def visible_post(observed):
-            rejected=next((self.find(observed,word,g) for word in ('照片未发送','发表失败','发送失败')
-                           if self.find(observed,word,g)),None)
-            if rejected:
-                main=observed['windows'].get('微信')
-                sidebar=[normalized(i['text']) for i in observed['items'] if main
-                         and main['X']+55<=center(i)[0]<=main['X']+300]
-                if any('微信团队' in word for word in sidebar) and any('微信安全提' in word for word in sidebar):
-                    raise DesktopSecurityError('朋友圈显示“'+rejected['text']+'”，微信团队出现微信安全提醒；保留现场，未重试。',
-                                               'security',observed['screenshot'])
-                raise MomentsNotSent('微信客户端提示：'+rejected['text']+'；未重试')
-            if '朋友圈' not in observed['windows'] or self.find(observed,'谁可以看',g):return False
-            body=[item for item in observed['items'] if g['X']+60<=center(item)[0]<=g['X']+g['WIDTH']-10
-                  and g['Y']+320<=center(item)[1]<=g['Y']+g['HEIGHT']]
-            body.sort(key=lambda item:(round(center(item)[1]/8),center(item)[0]))
-            words=''.join(normalized(item['text']) for item in body)
-            # Own author and caption must be together in the newly displayed top card.
-            return '阮阮' in words and expected in words
-        result=self.wait_for(visible_post,'published',timeout=15)
+            nonlocal candidate_seen,rejection,settled,checked_warning
+            g=observed['windows'].get('朋友圈')
+            if not g:
+                settled=0
+                return False
+            rejected=next((word for word in ('照片未发送','发表失败','发送失败') if self.find(observed,word,g)),None)
+            found=not already_visible and bool(self.own_caption(observed,text))
+            candidate_seen|=found
+            rejection=rejected or rejection
+            if found and rejected and not checked_warning:
+                checked_warning=True
+                self.scroll_timeline()
+            settled=settled+1 if found and not rejected else 0
+            return settled>=2
+
+        try:
+            result=self.wait_for(visible_post,'published',timeout=24)
+        except MomentsScreenTimeout:
+            if rejection and not candidate_seen and not already_visible:
+                raise MomentsNotSent('微信客户端提示：'+rejection+'；未重试') from None
+            if rejection:
+                raise RuntimeError('朋友圈卡片与客户端提示不一致，发表结果待核对') from None
+            raise
         self.composing=False
         return result
 

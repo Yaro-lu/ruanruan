@@ -16,8 +16,9 @@ export function observeDesktopPerson(config:DesktopConfig,contact:DesktopContact
   registry.observe(account,aliases,profile?.nickname??profile?.roomNickname??actorName);
   return registry.view(account,contact.kind==='group'?contact.username:'private')!;
 }
-export function syncDesktopIdentities(config:DesktopConfig) {
-  for(const contact of config.contacts) {
+export function syncDesktopIdentities(config:DesktopConfig, peerIds?:string[]) {
+  if(peerIds?.some(id=>!config.contacts.some(c=>c.peerId===id)))throw Error('Unknown identity sync route');
+  for(const contact of config.contacts.filter(contact=>!peerIds||peerIds.includes(contact.peerId))) {
     if(contact.kind==='group') {
       for(const member of contact.members??[])observeDesktopPerson(config,contact,member.username,member.name);
     } else if(contact.username)observeDesktopPerson(config,contact,contact.username,contact.actorName??contact.uiLabel);

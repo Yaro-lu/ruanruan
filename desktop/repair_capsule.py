@@ -3,6 +3,8 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import tomllib
 import uuid
 
@@ -16,7 +18,36 @@ def _toml(value):
     raise ValueError('Unsupported isolated Codex configuration value')
 
 
-def capsule_config(workspace, environment, original, auth_home):
+def runtime_files(executable, environment):
+    """Expose only the installed launcher and its literal exec target to tools.
+
+    Codex re-execs its binary inside bwrap. A user-local installation is not
+    part of :minimal, even though its trusted inference process starts normally.
+    Inspect static launchers without executing shell text or exposing HOME.
+    """
+    found = shutil.which(executable, path=environment.get('PATH'))
+    if not found: raise RuntimeError('Codex executable is unavailable')
+    result = []
+    current = Path(found).resolve()
+    for _ in range(8):
+        if current in result: raise RuntimeError('Codex launcher cycle')
+        if not current.is_file(): raise RuntimeError('Codex launcher target is unavailable')
+        result.append(current)
+        with current.open('rb') as stream: prefix = stream.read(65536)
+        if not prefix.startswith(b'#!'): return result
+        target = None
+        for line in prefix.decode('utf-8').splitlines():
+            if not line.strip().startswith('exec '): continue
+            parts = shlex.split(line)
+            if len(parts) == 3 and parts[0] == 'exec' and parts[2] == '$@' and Path(parts[1]).is_absolute():
+                target = Path(parts[1]).resolve()
+            break
+        if target is None: raise RuntimeError('Codex launcher must have a literal executable target')
+        current = target
+    raise RuntimeError('Codex launcher chain is too long')
+
+
+def capsule_config(workspace, environment, original, auth_home, executable='codex'):
     root = Path(workspace['path']).resolve()
     modules = (root / 'node_modules').resolve()
     shell_home = root / '.repair-validation/home'
@@ -35,6 +66,11 @@ def capsule_config(workspace, environment, original, auth_home):
         'permissions': {'repair': {'filesystem': {':minimal': 'read', str(root): 'write',
             str(modules): 'read', str(auth_home): 'deny', '/proc': 'deny'},
             'network': {'enabled': False}}}}
+    filesystem = value['permissions']['repair']['filesystem']
+    for path in runtime_files(executable, environment):
+        if path.is_relative_to(Path(auth_home).resolve()):
+            raise RuntimeError('Codex executable overlaps the private authentication store')
+        filesystem[str(path)] = 'read'
     # Only the active model provider crosses the boundary. No user hooks, MCPs,
     # skills, global instructions, project rules, or other service settings.
     provider = original.get('model_provider')
@@ -51,7 +87,7 @@ def isolated_model(workspace, directory, command, environment):
     original_home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
     original_config = original_home / 'config.toml'
     original = tomllib.loads(original_config.read_text()) if original_config.is_file() else {}
-    config = capsule_config(workspace, environment, original, original_home)
+    config = capsule_config(workspace, environment, original, original_home, command[0])
     shell = config['shell_environment_policy']['set']
     for name in ('HOME', 'TMPDIR'): Path(shell[name]).mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**environment, 'HOME': shell['HOME'], 'CODEX_HOME': str(original_home), 'TMPDIR': shell['TMPDIR']}

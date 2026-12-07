@@ -30,8 +30,34 @@ class CapsuleTests(unittest.TestCase):
         context = patch.dict(os.environ, {'CODEX_HOME': str(self.home)})
         context.start(); self.addCleanup(context.stop)
 
+    def test_user_local_launcher_grants_only_its_exact_runtime_files(self):
+        binary=self.root/'custom-install/v123/bin/codex';binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'\x7fELFfixture')
+        launcher=self.root/'launcher';launcher.write_text('#!/bin/sh\nexec "'+str(binary)+'" "$@"\n')
+        with patch.object(capsule.shutil,'which',return_value=str(launcher)):
+            config=capsule.capsule_config(self.workspace,self.env,{},self.home)
+        fs=config['permissions']['repair']['filesystem']
+        self.assertEqual(fs[str(binary)],'read');self.assertEqual(fs[str(launcher)],'read')
+        self.assertNotIn(str(binary.parent),fs);self.assertNotIn(str(self.root),fs)
+        self.assertEqual(fs[str(self.home)],'deny')
+
+    def test_missing_or_dynamic_launcher_fails_before_starting_inference(self):
+        launcher=self.root/'launcher'
+        for body in ['#!/bin/sh\nexec /missing-codex "$@"\n', '#!/bin/sh\nexec "$CUSTOM_CODEX" "$@"\n']:
+            launcher.write_text(body)
+            with self.subTest(body=body),patch.object(capsule.shutil,'which',return_value=str(launcher)):
+                with self.assertRaises(RuntimeError):capsule.capsule_config(self.workspace,self.env,{},self.home)
+
+    def test_runtime_files_never_override_authentication_denial(self):
+        binary=self.home/'codex';binary.write_bytes(b'\x7fELFfixture')
+        with patch.object(capsule.shutil,'which',return_value=str(binary)):
+            with self.assertRaisesRegex(RuntimeError,'authentication'):
+                capsule.capsule_config(self.workspace,self.env,{},self.home)
+
     def test_private_profile_preserves_shared_oauth_and_is_removed_after_exit(self):
-        with capsule.isolated_model(self.workspace, self.root, ['codex', '--help'], self.env) as (command, env):
+        binary=self.root/'fixture-codex';binary.write_bytes(b'\x7fELFfixture')
+        with patch.object(capsule.shutil,'which',return_value=str(binary)), \
+             capsule.isolated_model(self.workspace, self.root, ['codex', '--help'], self.env) as (command, env):
             private = next(self.home.glob('wechat-repair-*.config.toml'))
             config = tomllib.loads(private.read_text())
             self.assertEqual(config['model_provider'], 'chosen')

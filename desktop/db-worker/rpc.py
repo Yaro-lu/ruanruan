@@ -170,9 +170,11 @@ class Reader:
         self._roster_observed_at = 0
         self.pause_groups = False
         self.groups_since = 0
+        self.continuous_rooms = set()
 
     def initialize(self, settings, cursor=None):
         self.pause_groups=bool(settings.get('pauseGroups',False))
+        self.continuous_rooms=set(settings.get('continuousRoomIds',[]))
         self.groups_since=max(int((cursor or {}).get('groupsSince',0)),int(settings.get('groupsSince',0)))
         account_dir = settings['accountDirectory']
         if not re.fullmatch(r'[A-Za-z0-9_]+', account_dir):
@@ -220,13 +222,15 @@ class Reader:
         baseline=[]
         for chat in self.chats.values():
             if chat.is_chatroom and chat.username not in self.context_rooms:
-                if self.pause_groups:continue
+                if self.pause_groups and chat.username not in self.continuous_rooms:continue
                 rows=self.db.get_messages_by_username(chat.username,count=40,order='desc')
                 for row in reversed(rows):
-                    if self.groups_since and int(row[5] or 0)<self.groups_since:continue
+                    created_at = int(row[5] or 0)
+                    if self.groups_since and chat.username not in self.continuous_rooms and created_at < self.groups_since:continue
                     # A room discovered during polling may not have a context
                     # seed yet. Its persisted watermark still distinguishes old
                     # history from messages arriving while the reader restarted.
+
                     key=self.watermark_key(chat.username,row[17])
                     if key in self.watermarks and int(row[0])>self.watermarks[key]:
                         continue  # Leave new rows for the normal poll path.
@@ -276,6 +280,7 @@ class Reader:
             return {'peerId':'room-'+hashlib.sha256(chat.username.encode()).hexdigest()[:24],
                     'uiLabel':self.conversation_label(chat),'username':chat.username,'kind':'group','members':members,
                     **({'rosterObservedAt':self._roster_observed_at} if room and self._roster_observed_at else {}),
+                    'rosterComplete':bool(room) and len(members)==len(room.parsed_member_list),
                     'identityNote':'Verified public room; participants are separate identities'}
         actor=actor or chat
         identity=json.dumps([chat.username,actor.username],separators=(',',':'))
@@ -291,14 +296,16 @@ class Reader:
                 if getattr(person,field,'')}
 
     def refresh_routes(self, force=False):
-        previous_refresh = getattr(self.db, '_last_contact_refresh', 0)
         if force:self.db.refresh_contact_metadata(force=True)
         else:self.db.refresh_contact_metadata()
         observed = getattr(self.db, '_last_contact_refresh', 0)
         # Upstream refreshes at most every ten seconds. Cached reads do not
         # renew authorization; a missing room/query cannot keep a stale stamp.
-        verified = observed > previous_refresh and bool(getattr(self.db, '_db', lambda _: None)('contact/contact.db'))
-        if verified:self._roster_observed_at = int(time.time() * 1000)
+        age = time.monotonic() - observed
+        verified = observed > getattr(self, '_roster_refresh_seen', 0) and 0 <= age <= 120 and bool(getattr(self.db, '_db', lambda _: None)('contact/contact.db'))
+        if verified:
+            self._roster_refresh_seen = observed
+            self._roster_observed_at = int((time.time() - age) * 1000)
         contacts = list(self.db._contact_by_username.values())
         # Contact reloads replace objects even when nothing changed. Compare
         # only route/profile inputs, including raw room membership/nickname data.
@@ -316,6 +323,7 @@ class Reader:
                         # Accessing the parser verifies the new room buffer.
                         members = set(room.parsed_member_list)
                         if all(member['username'] in members for member in route.get('members', [])):
+                            route['rosterComplete'] = len(route.get('members',[]))==len(members)
                             route['rosterObservedAt'] = self._roster_observed_at
                             continue
                     route.pop('rosterObservedAt', None)
@@ -470,19 +478,22 @@ class Reader:
         parts=source.split(':')
         if len(parts)!=5 or parts[:2]!=['db',self.settings['accountDirectory']] or parts[2] not in self.chats:
             raise ValueError('Unknown media conversation')
-        if self.pause_groups and self.chats[parts[2]].is_chatroom:return None
+        if self.pause_groups and self.chats[parts[2]].is_chatroom and parts[2] not in self.continuous_rooms:return None
         row=self.find_message(parts[2],local_id=parts[4],shard=parts[3])
+
         event=self.make_event(row,self.chats[parts[2]],True,decode_media=True) if row else None
         if event and not self.has_pending_media(event):self.pending_media.pop(source,None)
         return event
 
-    def poll(self, pauseGroups=False, groupsSince=None):
+    def poll(self, pauseGroups=False, groupsSince=None, continuousRoomIds=None):
         events = []
         self.pause_groups=bool(pauseGroups)
         if groupsSince is not None:self.groups_since=max(self.groups_since,int(groupsSince))
+        if continuousRoomIds is not None:self.continuous_rooms=set(continuousRoomIds)
         self.refresh_routes()
         for chat in self.chats.values():
-            if chat.is_chatroom and self.pause_groups:continue
+            if chat.is_chatroom and self.pause_groups and chat.username not in self.continuous_rooms:continue
+            group_since=self.groups_since if chat.username not in self.continuous_rooms else 0
             for path, table in self.shards(chat.username):
                 key = self.watermark_key(chat.username, path)
                 last = int(self.watermarks.get(key, 0))
@@ -490,8 +501,8 @@ class Reader:
                 if maximum < last:
                     raise RuntimeError('Message sequence reset; inspect before importing history')
                 sql = (f'select {self.db._message_column_sql()} from {self.db._q(table)} '
-                       'where local_id > ?'+(' and create_time >= ?' if chat.is_chatroom and self.groups_since else '')+' order by local_id asc limit 100')
-                args=(last,self.groups_since) if chat.is_chatroom and self.groups_since else (last,)
+                       'where local_id > ?'+(' and create_time >= ?' if chat.is_chatroom and group_since else '')+' order by local_id asc limit 100')
+                args=(last,group_since) if chat.is_chatroom and group_since else (last,)
                 rows=list(self.db.execute_query(path, sql, args))
                 for raw in rows:
                     row = self.db._normalize_message_row(raw, path)
@@ -501,7 +512,7 @@ class Reader:
                     event=self.make_event(row,chat)
                     if event:
                         events.append(event)
-                if chat.is_chatroom and self.groups_since and len(rows)<100:
+                if chat.is_chatroom and group_since and len(rows)<100:
                     self.watermarks[key]=max(int(self.watermarks.get(key,0)),maximum)
         events.sort(key=lambda e:(e['database']['createdAt'],e['database']['conversationUsername'],e['database']['shard'],e['database']['localId']))
         return {'events': events, 'cursor': self.cursor(), 'routes': list(self.routes.values())}
@@ -510,9 +521,9 @@ class Reader:
         # One item per RPC lets the caller schedule send confirmation before the
         # next decode. New messages precede old baseline media; no input is lost.
         if self.pause_groups:
-            self.pending_media={source:pending for source,pending in self.pending_media.items() if not source.split(':')[2].endswith('@chatroom')}
+            self.pending_media={source:pending for source,pending in self.pending_media.items() if not source.split(':')[2].endswith('@chatroom') or source.split(':')[2] in self.continuous_rooms}
         due=[(source,pending) for source,pending in self.pending_media.items()
-             if pending['next']<=time.monotonic() and not (self.pause_groups and source.split(':')[2].endswith('@chatroom'))]
+             if pending['next']<=time.monotonic() and not (self.pause_groups and source.split(':')[2].endswith('@chatroom') and source.split(':')[2] not in self.continuous_rooms)]
         if not due:return {'events':[],'cursor':self.cursor()}
         source,pending=min(due,key=lambda item:(item[1].get('baseline',False),item[1]['next']))
         try:

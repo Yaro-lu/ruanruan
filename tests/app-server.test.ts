@@ -461,7 +461,41 @@ test('abort interrupts the exact active turn, waits for settlement and never sta
   });
   const r = await runAppServerCodex({ prompt: '任务', cwd: '/tmp', mode: 'workspace', signal: controller.signal }, path);
   assert.match(r.error!, /任务已停止/);
+  assert.doesNotMatch(r.error!, /超时/);
   assert.equal(starts, 1); assert.equal(interrupts, 1);
+});
+
+test('deadline cancellation remains a timeout when the native turn settles as interrupted', async t => {
+  for (const error of [undefined, { message: 'native turn cancelled' }]) {
+    let starts = 0, interrupts = 0;
+    const path = await fixture(t, (value, send) => {
+      if (value.method === 'initialize') response(send, value, {});
+      if (value.method === 'thread/start') response(send, value, { thread: { id: 'review-thread', ephemeral: true } });
+      if (value.method === 'turn/start') {
+        starts++; response(send, value, { turn: { id: 'review-turn' } });
+      }
+      if (value.method === 'turn/interrupt') {
+        interrupts++;
+        assert.deepEqual(value.params, { threadId: 'review-thread', turnId: 'review-turn' });
+        response(send, value, {});
+        notification(send, 'turn/completed', { threadId: 'review-thread',
+          turn: { id: 'review-turn', status: 'interrupted', error } });
+      }
+    });
+    const result = await runAppServerCodex({ prompt: 'offline review', cwd: '/tmp', mode: 'plan',
+      profile: 'consolidation', ephemeral: true, timeoutMs: 200 }, path);
+    assert.equal(result.error, 'Codex 调用超时；原任务未自动重跑。');
+    assert.equal(starts, 1); assert.equal(interrupts, 1);
+  }
+});
+
+test('a deadline before native turn submission is still a timeout rather than a manual stop', async t => {
+  let starts = 0;
+  const path = await fixture(t, value => { if (value.method === 'turn/start') starts++; });
+  const result = await runAppServerCodex({ prompt: 'offline review', cwd: '/tmp', mode: 'plan',
+    profile: 'consolidation', ephemeral: true, timeoutMs: 100 }, path);
+  assert.equal(result.error, 'Codex 调用超时；原任务未自动重跑。');
+  assert.equal(starts, 0);
 });
 
 test('an idle work turn is interrupted while an active command has a longer progress window', async t => {

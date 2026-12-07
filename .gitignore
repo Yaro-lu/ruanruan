@@ -50,3 +50,7 @@ __pycache__/
 /dist
 
 .memory-build/
+
+# Isolated validation data and intermediate builds.
+/.repair-validation/
+/dist-desktop

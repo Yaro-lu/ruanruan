@@ -323,11 +323,13 @@ def conversation_label_matches(text, settings, *, search=False):
     if actual == expected:return True
     if not group or not settings.get('username'):return False
     truncated = re.fullmatch(r'(.+?)(?:…+|\.{3})', actual) if search else None
-    # OCR can omit emoji in a title, and search rows can visibly end in an
-    # ellipsis. Accept only an exact remaining name/prefix belonging to one
-    # known room; keep the full title check after opening the search result.
+    # OCR can vary full-/half-width parentheses or omit emoji in a title,
+    # and search rows can visibly end in an ellipsis. Keep these aliases in
+    # the unique-room path; do not turn them into unchecked exact matches.
+    # Keep the full title check after opening the search result.
     def key(value):
-        return ''.join(c for c in value if unicodedata.category(c) not in ('So', 'Cf', 'Mn'))
+        return ''.join(c for c in value.translate(str.maketrans('（）', '()'))
+                       if unicodedata.category(c) not in ('So', 'Cf', 'Mn'))
     observed = key(truncated.group(1) if truncated else actual)
     if not observed:return False
     contacts = json.loads(BRIDGE_CONFIG.read_text())['contacts']
@@ -346,16 +348,18 @@ def register_routes(routes):
     for route in routes:contacts[route['peerId']]=route
     updated={**bridge,'multiUser':True,'contacts':list(contacts.values())}
     if updated!=bridge:
-        identity_fields=lambda value:[{k:v for k,v in contact.items() if k!='rosterObservedAt'} for contact in value['contacts']]
-        changed_identities=identity_fields(updated)!=identity_fields(bridge)
+        identity_fields=lambda value:[{k:v for k,v in contact.items() if k not in ('rosterObservedAt','rosterComplete')} for contact in value['contacts']]
+        previous={c['peerId']:c for c in identity_fields(bridge)}
+        changed_peers=[c['peerId'] for c in identity_fields(updated) if previous.get(c['peerId'])!=c]
         save_json(BRIDGE_CONFIG,updated)
-        if changed_identities:bridge_call('sync-identities',{})
+        if changed_peers:bridge_call('sync-identities',{'peerIds':changed_peers})
 
 
 def initialize_reader(current, settings, cursorpath, expected=None, prepare=False):
     cursor=json.loads(cursorpath.read_text()) if cursorpath.exists() else None
     sleep=sleep_status(DATA)
-    result=current.call('init',{'settings':{**settings,'pauseGroups':sleep['sleeping'],'groupsSince':int(sleep['groupsSince']/1000)},'cursor':cursor},timeout=180)
+    result=current.call('init',{'settings':{**settings,'pauseGroups':sleep['sleeping'],'groupsSince':int(sleep['groupsSince']/1000),'continuousRoomIds':bridge_call('processor-rooms',{}).get('rooms',[])},'cursor':cursor},timeout=180)
+
     binding={k:result['binding'][k] for k in ('accountDirectory','selfUsername','ownerUsername')}
     if not prepare and binding!=expected:
         raise DesktopSecurityError('Database identity differs from the prepared binding')
@@ -477,19 +481,7 @@ def idle_inspected_view(reader,settings,*,timings,health):
             control('fit_window',{});fitted=True
 
 
-def ensure_owner(reader, settings, lease, timings=None, health=None):
-    if settings.get('kind') == 'group' and settings['uiLabel'].endswith('@chatroom'):
-        raise RuntimeError('Group display title is not available in current contact metadata')
-    current=inspected_view(reader,settings,header_only=True,timings=timings,health=health)
-    if current['ownerVisible']:return current
-    g=current['geometry'];x,y=g['X'],g['Y']
-    # Search result is selected by visible exact label, not a guessed first row.
-    control_sequence(lease,[{'action':'click','x':x+145,'y':y+56},
-        {'action':'key','key':'ctrl+a'},
-        {'action':'paste_text','text':settings['uiLabel']},
-        {'action':'screenshot','name':'desktop.png','wait':0}],timings)
-    try:items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':[x+60,y+80,300,min(g['HEIGHT']-100,500)]},timings)['items']
-    except RuntimeError:items=[]
+def local_search_matches(items, settings):
     center_y=lambda item:sum(p[1] for p in item['box'])/4
     # Web suggestions can repeat the exact contact label below the local hit.
     # Keep their section boundary so they cannot inherit the "联系人" heading.
@@ -506,16 +498,40 @@ def ensure_owner(reader, settings, lease, timings=None, health=None):
         if not preceding:return False
         section=section_name(max(preceding,key=center_y))
         return section in (('群聊','最近聊天') if settings.get('kind')=='group' else ('联系人','好友','最近聊天'))
-    exact=[i for i in items if local_result(i) and conversation_label_matches(i['text'],settings,search=True) and i['score']>=.8]
-    if len(exact)!=1:
-        result=ask_recovery('conversation','Exact conversation search result is missing or ambiguous',g,current['screen'],
-            [{'id':'conversation_candidates','x':x+60,'y':y+80,'width':300,'height':min(g['HEIGHT']-100,500)}])
-        if not result or result.get('decision')!='locate' or not result.get('point'):
-            raise RuntimeError('Exact conversation search result is missing or ambiguous')
-        cx,cy=result['point']['x'],result['point']['y']
+    return [i for i in items if local_result(i) and conversation_label_matches(i['text'],settings,search=True) and i['score']>=.8]
+
+
+def ensure_owner(reader, settings, lease, timings=None, health=None):
+    if settings.get('kind') == 'group' and settings['uiLabel'].endswith('@chatroom'):
+        raise RuntimeError('Group display title is not available in current contact metadata')
+    current=inspected_view(reader,settings,header_only=True,timings=timings,health=health)
+    if current['ownerVisible']:return current
+    g=current['geometry'];x,y=g['X'],g['Y']
+    control_sequence(lease,[{'action':'click','x':x+145,'y':y+56},
+        {'action':'key','key':'ctrl+a'},
+        {'action':'paste_text','text':settings['uiLabel']},
+        {'action':'screenshot','name':'desktop.png','wait':0}],timings)
+    region=[x+60,y+80,300,min(g['HEIGHT']-100,500)]
+    for attempt in range(3):
+        if attempt:
+            capture_screen(timings)
+        try:items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':region},timings)['items']
+        except RuntimeError:items=[]
+        exact=local_search_matches(items,settings)
+        if len(exact)!=1:
+            result=ask_recovery('conversation','Exact conversation search result is missing or ambiguous',g,current['screen'],
+                [{'id':'conversation_candidates',**dict(zip(('x','y','width','height'),region))}])
+            if not result or result.get('decision')!='locate' or not result.get('point'):
+                raise RuntimeError('Exact conversation search result is missing or ambiguous')
+            cx,cy=result['point']['x'],result['point']['y']
+        else:
+            box=exact[0]['box'];cx=region[0]+sum(p[0] for p in box)/4;cy=region[1]+sum(p[1] for p in box)/4
+        # Online suggestions can appear above a local hit after OCR starts.
+        # Re-read the results if the pixels behind the click have moved.
+        clicked=control('click',{'capture':False,'x':round(cx),'y':round(cy),'leaseId':lease,'searchRegion':region[:3]+[round(cy)-region[1]+1]})
+        if clicked.get('clicked') is True:break
     else:
-        box=exact[0]['box'];cx=x+60+sum(p[0] for p in box)/4;cy=y+80+sum(p[1] for p in box)/4
-    control('click',{'capture':False,'x':round(cx),'y':round(cy),'leaseId':lease})
+        raise RuntimeError('Conversation search changed before it could be selected')
     current=inspected_view(reader,settings,header_only=True,timings=timings,health=health)
     if not current['ownerVisible']:
         current=model_view(settings,'Conversation title OCR did not match the verified contact',current,header_only=True) or current
@@ -560,7 +576,7 @@ def mention_key(name):
     return ''.join(c for c in value if c.isalnum() or c=='_')
 
 
-def mention_candidate(items, mention, members=None, render_names=None):
+def mention_candidate(items, mention, members=None, render_names=None, *, popup_bottom=None):
     """Resolve one visible label to one member, never by nickname alone.
 
     Readable labels can identify one account. A sole row from a uniquely named
@@ -589,6 +605,21 @@ def mention_candidate(items, mention, members=None, render_names=None):
                 and unique(lambda name:mention_key(name).startswith(prefix))
         return False
     candidates=[item for item in items if matches(item)]
+    if len(candidates)>1 and popup_bottom is not None and unique(lambda alias:alias==mention['name']):
+        # New messages can move history while the picker opens, so screenshot
+        # differencing also returns old sender labels. The one-row full-name
+        # picker is anchored immediately above the editor. A tentative click
+        # here still requires the exact native chip and unique roster owner.
+        anchored=[]
+        for item in candidates:
+            box=item.get('box',[])
+            if len(box)!=4 or any(len(point)!=2 for point in box):continue
+            left,right=min(p[0] for p in box),max(p[0] for p in box)
+            top,bottom=min(p[1] for p in box),max(p[1] for p in box)
+            if right>left and 0<bottom-top<=40 and popup_bottom-40<=top<bottom<=popup_bottom:
+                anchored.append(item)
+        if len(anchored)==1:
+            return {**anchored[0],'requiresChipCheck':True,'exactNativeName':True}
     if not candidates and len(items)==1 and unique(lambda alias:alias==mention['name']):
         # A full-name search may locate a row whose decorative Unicode OCR
         # cannot read. Its box is only a tentative click target: the exact
@@ -624,7 +655,7 @@ def select_mention(reader, current, mention, lease, render_names=None, members=N
         try:
             items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':rect,
                 'beforePath':'/exchange/'+before.name},timings)['items']
-            candidate=mention_candidate(items,mention,members,render_names)
+            candidate=mention_candidate(items,mention,members,render_names,popup_bottom=rect[3])
         except RuntimeError as error:
             result=ask_recovery('mention',error,current['geometry'],current['screen'],
                 [{'id':'mention_candidates','x':rect[0],'y':rect[1],'width':rect[2],'height':rect[3]}],
@@ -929,7 +960,7 @@ def accept_events(events,settings):
 
 def ingest(reader, settings, timings=None):
     sleep=sleep_status(DATA)
-    batch=reader.call('poll',{'pauseGroups':sleep['sleeping'],'groupsSince':int(sleep['groupsSince']/1000)})
+    batch=reader.call('poll',{'pauseGroups':sleep['sleeping'],'groupsSince':int(sleep['groupsSince']/1000),'continuousRoomIds':bridge_call('processor-rooms',{}).get('rooms',[])})
     if timings is not None:
         rpc=batch.get('_rpcTiming',{})
         for key in ('lockWaitMs','rpcMs'):

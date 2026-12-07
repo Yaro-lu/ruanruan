@@ -132,6 +132,7 @@ export function createDesktopMonitor(config: DesktopConfig, callbacks: ChannelCa
           if(sleep.sleeping&&!wasSleeping)rooms.suspend();
           wasSleeping=sleep.sleeping;
           if(!sleep.sleeping&&!store.status().paused)for(const due of rooms.due(Date.now(),sleep.groupsSince)) {
+            if(store.processorRooms().includes(due.roomId))continue;
             const message=store.storedIncoming(due.eventId);
             if(message)try { await callbacks.onMessage({...message,scheduledRoomCheck:true}); }
             catch(error) { logger.error('Scheduled room check failed', {room:due.roomId,error:String(error).slice(0,200)}); }
