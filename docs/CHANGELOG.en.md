@@ -2,6 +2,14 @@
 
 [简体中文](../CHANGELOG.md) | **English**
 
+## V1.2.3 — 2026-12-13
+
+- Fix native mentions for punctuation-only names and detect Moments windows in Chinese and English. Add opt-in desktop alerts.
+- Reduce SQLite queue contention and idle writes. Batch memory updates and optionally run vector queries in a worker thread.
+- Document the unsuccessful automated repair attempt, the manual fix and the regression results against V1.2.2.
+
+See [V1.2.3 notes, validation and upgrade steps in Chinese](UPDATES.md#v123--2026-12-13).
+
 ## V1.2.2 — 2026-12-07
 
 - Fix group-title parentheses matching, native mention selection, same-title WeChat windows and review timeout classification.

@@ -3,7 +3,7 @@ import { mkdirSync, openSync, closeSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import * as sqliteVec from 'sqlite-vec';
-import { createEmbedder, memoryEmbeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE, type EmbeddingConfig, embeddingErrorCode } from './embeddings.js';
+import { createEmbedder, encodeQuery, memoryEmbeddingConfig, embeddingProfile, LEGACY_EMBEDDING_PROFILE, type EmbeddingConfig, embeddingErrorCode } from './embeddings.js';
 import { rankMemories, redactForgotten } from './memory-recall.js';
 import { memorySearchTerms as lexicalTerms, memoryFtsQuery } from './memory-tokenizer.js';
 import type { ForgottenFact } from './memory-facts.js';
@@ -196,8 +196,12 @@ export function createSemanticMemory(directory: string, scope: string) {
     use(db => {
       pruneExpired(db);
       db.prepare('DELETE FROM query_cache WHERE at<?').run(Date.now() - 86400000);
-      for (const [key, cached] of queryVectors) if (key.startsWith(path + ':'))
-        db.prepare('INSERT OR REPLACE INTO query_cache VALUES(?,?,?)').run(key.slice(path.length + 1), cached.at, cached.vector);
+      for (const [key, cached] of queryVectors) if (key.startsWith(path + ':')) {
+        if (cached.at <= Date.now() - 86400000) { queryVectors.delete(key); continue; }
+        db.prepare(`INSERT INTO query_cache VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE
+          SET at=excluded.at,vector=excluded.vector WHERE excluded.at>query_cache.at`)
+          .run(key.slice(path.length + 1), cached.at, cached.vector);
+      }
     });
     const usage = pendingUsage.get(path) ?? [];
     pendingUsage.delete(path);
@@ -257,10 +261,12 @@ export function createSemanticMemory(directory: string, scope: string) {
           : db.prepare('SELECT rowid,id,hash FROM documents WHERE is_chat=0 OR id=?')
             .all(previous.tail.length ? `chat:${previous.tail[0].id}` : '');
         reconcile(db, old as DocumentRow[], expected);
-        db.prepare("INSERT OR REPLACE INTO meta VALUES('conversation_cursor',?)").run(JSON.stringify({
+        const checkpoint = JSON.stringify({
           version: CONVERSATION_INDEX_VERSION, after: source.after, revision: source.revision, cursor,
           tail: chunks.at(-1) ?? [],
-        }));
+        });
+        if (raw?.value !== checkpoint)
+          db.prepare("INSERT OR REPLACE INTO meta VALUES('conversation_cursor',?)").run(checkpoint);
         db.exec('COMMIT');
         return { read, rebuilt: rebuild, through: cursor };
       } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -323,30 +329,35 @@ export function createSemanticMemory(directory: string, scope: string) {
   async function search(query: string, options: { config?: EmbeddingConfig; signal?: AbortSignal; force?: boolean;
     validate?: (docs: MemoryDocument[]) => MemoryDocument[] } = {}) {
     const started = performance.now();
-    const timing = { localMs: 0, embeddingMs: 0, vectorMs: 0, validationMs: 0 };
+    const timing = { localMs: 0, embeddingMs: 0, requestMs: 0, resultWaitMs: 0, vectorMs: 0, validationMs: 0 };
     const config = options.config ?? memoryEmbeddingConfig();
     const profile = config ? embeddingProfile(config) : LEGACY_EMBEDDING_PROFILE;
-    const count = read(db => db.prepare('SELECT 1 FROM embedding_profiles WHERE id=?').get(profile.id)
-      ? Number(db.prepare(`SELECT COUNT(*) AS n FROM ${vectorTable(profile)}`).get()!.n) : 0, 0);
+    const key = fingerprint(`${profile.id}:${query.slice(0, 2000)}`), memoryKey = `${path}:${key}`;
+    const cached = queryVectors.get(memoryKey);
+    const fresh = cached && cached.at > Date.now() - 86400000 ? cached.vector : undefined;
+    const eligible = !!config && (options.force || !trivialMemoryQuery(query));
+    const { count, disk } = read(db => {
+      const count = db.prepare('SELECT 1 FROM embedding_profiles WHERE id=?').get(profile.id)
+        ? Number(db.prepare(`SELECT COUNT(*) AS n FROM ${vectorTable(profile)}`).get()!.n) : 0;
+      const disk = count && eligible && !fresh
+        ? db.prepare('SELECT vector FROM query_cache WHERE hash=? AND at>?').get(key, Date.now() - 86400000) : undefined;
+      return { count, disk };
+    }, { count: 0, disk: undefined });
     let status = 'lexical', fallbackReason: string | undefined, cacheHit = false;
     let queryTokens: number | undefined;
     // Start the bounded network request before local candidate selection. Only
     // actual reply turns reach this entry point; monitored group rows do not.
     const vectorRequest = (async (): Promise<Float32Array | undefined> => {
-      if (!config || !count || (!options.force && trivialMemoryQuery(query))) return;
+      if (!config || !count || !eligible) return;
       const start = performance.now();
-      const key = fingerprint(`${profile.id}:${query.slice(0, 2000)}`), memoryKey = `${path}:${key}`;
-      const cached = queryVectors.get(memoryKey);
-      if (cached && cached.at > Date.now() - 86400000) { cacheHit = true; return cached.vector; }
-      const disk = read(db => db.prepare('SELECT vector FROM query_cache WHERE hash=? AND at>?').get(key, Date.now() - 86400000), undefined);
+      if (fresh) { cacheHit = true; return fresh; }
       if (disk) {
         const blob = disk.vector as Uint8Array;
         cacheHit = true;
         return new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
       }
-      const client = createEmbedder(config);
       try {
-        const result = await client.embed([query.slice(0, 2000)], config.queryTimeoutMs, options.signal, 'query');
+        const result = await encodeQuery(config, query.slice(0, 2000), options.signal, timing);
         queryTokens = result.tokens;
         const usage = pendingUsage.get(path) ?? [];
         usage.push({ tokens: result.tokens, provider: result.provider, model: result.model, usage: result.usage, at: Date.now() }); pendingUsage.set(path, usage.slice(-128));
@@ -357,7 +368,7 @@ export function createSemanticMemory(directory: string, scope: string) {
       } catch (error) {
         fallbackReason = embeddingErrorCode(error);
         status = options.signal?.aborted ? 'cancelled' : 'lexical_fallback';
-      } finally { timing.embeddingMs = performance.now() - start; await client.close(); }
+      } finally { timing.embeddingMs = performance.now() - start; }
     })();
     const localStart = performance.now();
     const documents = read(db => lexicalCandidates(db, query), [] as MemoryDocument[]);

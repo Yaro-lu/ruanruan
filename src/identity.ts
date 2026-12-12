@@ -67,6 +67,11 @@ export function createIdentityStore(directory=DATA_DIR) {
     });
   }
   function get(account:IdentityAccount):PersonIdentity|undefined {return use(db=>{const row=find(db,account);return row?decode(row):undefined;});}
+  // Looking up an existing subject while rebuilding a memory projection
+  // is not a new encounter. Bootstrap only genuinely missing identities.
+  function ensure(account:IdentityAccount):PersonIdentity {
+    return get(account) ?? observe(account);
+  }
   function view(account:IdentityAccount,audience='private'):IdentityView|undefined {
     return use(db=>{
       const row=find(db,account);if(!row)return;
@@ -118,5 +123,5 @@ export function createIdentityStore(directory=DATA_DIR) {
       .all(audience,account.platform,account.channelAccountId,text,text,text).map(decode));
   }
   const list=()=>use(db=>db.prepare('SELECT * FROM people ORDER BY id').all().map(decode));
-  return {observe,get,view,setName,setPreferredName,bindAccount,lookupName,resolveName,accounts,mentioned,list};
+  return {observe,ensure,get,view,setName,setPreferredName,bindAccount,lookupName,resolveName,accounts,mentioned,list};
 }

@@ -26,12 +26,12 @@ PROTECTED = {'desktop/repair_workspace.py', 'desktop/repair_worker.py', 'desktop
     'desktop/background_budget.py', 'desktop/repair_capsule.py',
     'desktop/deployment_hold.py', 'desktop/deploy_hold.py', 'src/desktop/deployment-hold.ts',
     'desktop/install_database_transport.py',
-    'desktop/security_notify.py', 'desktop/wechat_gui.py', 'desktop/transport_recovery.py',
+    'desktop/security_notify.py', 'desktop/queue_watchdog.py', 'desktop/wechat_gui.py', 'desktop/transport_recovery.py',
     'desktop/manual_control.py', 'src/desktop/manual-control.ts',
     'desktop/selkies_manual_control.py', 'desktop/install_selkies_control.py',
     'src/wechat/access.ts', 'src/desktop/store.ts', 'src/desktop/cli.ts',
     'src/desktop/database-proof.ts', 'src/desktop/config.ts', 'src/desktop/identity.ts'}
-HOST_TESTS = {'tests/desktop-security.test.py', 'tests/desktop-delivery-recovery.test.py', 'tests/desktop-manual-control.test.py',
+HOST_TESTS = {'tests/desktop-security.test.py', 'tests/desktop-offline-monitor.test.py', 'tests/desktop-delivery-recovery.test.py', 'tests/desktop-manual-control.test.py',
     'tests/desktop-deployment-hold.test.py', 'tests/desktop-channel.test.ts',
     'tests/desktop-database.test.ts', 'tests/desktop-only-imports.test.ts',
     'tests/desktop-deployment-hold.test.ts'}

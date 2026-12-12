@@ -10,7 +10,7 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
   const identities=createIdentityStore(directory);
   const platform=person?.platform??'wechat';
   const identityAccount=person?{platform,channelAccountId:person.accountId,actorId:person.actorId}:undefined;
-  const owner=identityAccount?identities.observe(identityAccount):undefined;
+  const owner=identityAccount?identities.ensure(identityAccount):undefined;
   const group=person?.audience.endsWith('@chatroom');
   const scope:MemoryScope=work?{kind:'work',id:accountId}:person
     ?{kind:group?'group':'private',id:JSON.stringify([platform,person.accountId,group?person.audience:owner!.id])}
@@ -19,14 +19,14 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
   const ownSubject=owner?.id??`conversation:${accountId}`;
   function speaker(source?:ConversationMessage) {
     const actor=(source?.payload as any)?.chatContext?.actorId;
-    return identityAccount&&actor?identities.observe({...identityAccount,actorId:actor}).id:ownSubject;
+    return identityAccount&&actor?identities.ensure({...identityAccount,actorId:actor}).id:ownSubject;
   }
   function resolve(subject:string,source?:ConversationMessage):string|undefined {
     if(subject===ownSubject||/^local_[a-f0-9]{24}$/u.test(subject))return subject;
     const legacy=/^participant:([^:]+):(.+)$/u.exec(subject);
     const label=legacy?.[2]??subject;
     if(/^(user|本人|我|说话人)$/u.test(label)) {
-      return legacy&&identityAccount?identities.observe({...identityAccount,actorId:legacy[1]}).id:speaker(source);
+      return legacy&&identityAccount?identities.ensure({...identityAccount,actorId:legacy[1]}).id:speaker(source);
     }
     if(identityAccount) {
       const matches=identities.resolveName(label,identityAccount,person!.audience);
@@ -36,7 +36,7 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
   }
   function subject(subject:string,source?:ConversationMessage) {
     const legacy=/^participant:([^:]+):(.+)$/u.exec(subject);
-    const author=legacy&&identityAccount?identities.observe({...identityAccount,actorId:legacy[1]}).id:speaker(source);
+    const author=legacy&&identityAccount?identities.ensure({...identityAccount,actorId:legacy[1]}).id:speaker(source);
     return resolve(subject,source)??localFactSubjectId(scope,author,legacy?.[2]??subject);
   }
   function relatedPeople(room?:RoomSnapshot):string[] {

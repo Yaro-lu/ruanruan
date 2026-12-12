@@ -46,6 +46,7 @@ import { pendingConsolidation, consolidationOptions, commitConsolidation, failCo
 import { createLifeStore, LIFE_PROFILE } from './character-life.js';
 import { deliverChatMessages } from './utils/chat-reply.js';
 import { memoryEmbeddingConfig } from './embeddings.js';
+import { createMemoryIndexQueue, memoryIndexChanges } from './memory-index-queue.js';
 import { characterDeliveryBlockedReason, needsCharacterReview,hasCharacterApproval } from './character-review.js';
 import {retainRuntimeFailure} from './runtime-notice.js';
 import { resolveCharacterMedia } from './character-media.js';
@@ -80,10 +81,9 @@ const preparationStops = new Set<string>();
 const queuedDrains = new Map<string, ReturnType<typeof setTimeout>>();
 const idleCompactions = new Map<string, ReturnType<typeof setTimeout>>();
 const idleMemories = new Map<string, ReturnType<typeof setTimeout>>();
-const indexTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const indexRequests = new Map<string, AbortController>();
+let indexQueue: ReturnType<typeof createMemoryIndexQueue> | undefined;
 function cancelMemory(accountId: string, session: Session) {
-  indexRequests.get(accountId)?.abort();
+  indexQueue?.interrupt();
   clearTimeout(idleMemories.get(accountId)); idleMemories.delete(accountId);
   if (session.backgroundJobId) requestStop(session.backgroundJobId);
 }
@@ -116,6 +116,25 @@ async function runDaemon(): Promise<void> {
   const sessionStore = createSessionStore();
   type Runtime = { account: ChannelAccount; session: Session; sender: WechatSender };
   const runtimes = new Map<string, Runtime>();
+  const foregroundBusy = () => [...runtimes.values()].some(({account, session}) =>
+    session.state === 'processing' || !!session.activeJobId || !!session.workJobId
+    || (!session.queuePaused && !!queuedMessages.get(account.accountId)?.length));
+  indexQueue = createMemoryIndexQueue({
+    busy: () => desktopDeployHeld() || proactiveBusy() || foregroundBusy(),
+    blocked: id => !!runtimes.get(id)?.session.backgroundJobId || !!queuedMessages.get(id)?.length,
+    async run(id, signal) {
+      const { account, session } = runtimes.get(id)!;
+      const peer = session.jobFromUserId ?? account.userId;
+      if (!peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6') return 'done';
+      const config = memoryEmbeddingConfig();
+      const index = createMemoryStore(id, undefined, account.person).semantic(peer, session.conversationAfter);
+      if (!config) { index.refresh(); return 'done'; }
+      const result = await index.index(config, signal);
+      if (result.indexed) logger.info('Memory embeddings indexed', result);
+      return result.indexed >= Math.min(config.indexBatchSize ?? 64, 32) ? 'more' : 'done';
+    },
+    failed: delayMs => logger.warn('Background memory indexing postponed', { delayMs }),
+  });
   function runtime(peer: string, context?: IncomingMessage['chatContext']): Runtime {
     const account = conversationAccount(base, peer, context);
     const found = runtimes.get(account.accountId);
@@ -150,7 +169,7 @@ async function runDaemon(): Promise<void> {
     }
     scheduleIdleCompaction(account, session, sessionStore, sender, config);
     scheduleMemory(account, session, sessionStore, config);
-    scheduleIndex(account, session);
+    if (account.entryRole !== 'control') indexQueue?.register(account.accountId);
     return result;
   }
   runtime(base.userId);
@@ -198,7 +217,7 @@ async function runDaemon(): Promise<void> {
   const proactive = base.transport==='desktop' && base.entryRole==='character'
     ? createProactiveRuntime(base,()=>[...runtimes.values()],()=>[...runtimes.values()].some(r=>
       r.session.state==='processing'||!!r.session.activeJobId||!!r.session.workJobId||!!r.session.backgroundJobId
-      ||!!queuedMessages.get(r.account.accountId)?.length)||indexRequests.size>0) : undefined;
+      ||!!queuedMessages.get(r.account.accountId)?.length)||!!indexQueue?.running) : undefined;
   proactiveBusy=()=>proactive?.busy??false;
   const callbacks: ChannelCallbacks = {
     onMessage: async msg => {
@@ -221,6 +240,7 @@ async function runDaemon(): Promise<void> {
 
   const shutdown = (): void => {
     logger.info('Shutting down...');
+    indexQueue?.stop();
     proactive?.stop();
     monitor.stop();
     process.exit(0);
@@ -740,24 +760,6 @@ function scheduleIdleCompaction(
   }, COMPACTION_IDLE_MS));
 }
 
-function scheduleIndex(account: ChannelAccount, session: Session) {
-  if (account.entryRole === 'control') return;
-  clearTimeout(indexTimers.get(account.accountId));
-  indexTimers.set(account.accountId, setTimeout(async () => {
-    try {
-      const config = memoryEmbeddingConfig(), peer = session.jobFromUserId ?? account.userId;
-      if ((desktopDeployHeld() || proactiveBusy()) || !peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6'
-        || session.activeJobId || session.workJobId || session.state === 'processing'
-        || queuedMessages.get(account.accountId)?.length) return;
-      const controller = new AbortController(); indexRequests.set(account.accountId, controller);
-      const index = createMemoryStore(account.accountId,undefined,account.person).semantic(peer, session.conversationAfter);
-      const result = config ? await index.index(config, controller.signal) : { indexed: 0, ...index.refresh() };
-      if (result.indexed) logger.info('Memory embeddings indexed', result);
-    } catch { logger.warn('Background memory indexing postponed'); }
-    finally { indexRequests.delete(account.accountId); scheduleIndex(account, session); }
-  }, 30000));
-}
-
 function scheduleMemory(account: ChannelAccount, session: Session, store: ReturnType<typeof createSessionStore>, config: ReturnType<typeof loadConfig>, delay = CONSOLIDATION_IDLE_MS) {
   clearTimeout(idleMemories.get(account.accountId));
   if (account.entryRole === 'control') return;
@@ -805,6 +807,7 @@ async function watchMemory(id: string, account: ChannelAccount, session: Session
             inputTokens: status.result?.inputTokens, outputTokens: status.result?.outputTokens });
         } else if (canCommit && job.consolidation) {
           const outcome = commitConsolidation(account.accountId, job.consolidation, status.result!);
+          memoryIndexChanges.emit('changed', account.accountId);
           committed = true;
           logger.info('Delivered conversation consolidated', { id, through: job.consolidation.through, ...outcome });
         } else if (job.consolidation && status.state === 'failed' && !stopRequested(id)

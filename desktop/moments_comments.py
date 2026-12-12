@@ -24,7 +24,10 @@ class ChangedComment(RuntimeError):
     pass
 
 
-STAMP = re.compile(r'^(?:刚刚|\d+(?:秒钟?|分钟|小时|天)前|(?:今天|昨天|前天)(?:\d{1,2}:\d{2})?|(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\d{1,2}:\d{2})?)$')
+STAMP = re.compile(
+    r'^(?:刚刚|\d+(?:秒钟?|分钟|小时|天)前|(?:今天|昨天|前天)(?:\d{1,2}:\d{2})?|(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\d{1,2}:\d{2})?'
+    r'|Justnow|(?:Today|Yesterday)(?:\d{1,2}:\d{2}(?:AM|PM)?)?|\d+(?:sec(?:ond)?|min(?:ute)?|hr|hour|day)(?:s|\(s\))?ago'
+    r'|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\d{1,2}(?:,\d{4})?)$',re.I)
 PANEL_SCAN = """from PIL import Image
 import json,sys
 path,x,y,w,h,start= sys.argv[1:]
@@ -113,8 +116,8 @@ class CommentUI(MomentsUI):
         else:
             raise ChangedComment('当前评论无法唯一定位')
         row = matches[0]
-        expected = '阮阮回复'+row['author']
-        if any(r['author']==expected and normalized(r['text'])==normalized(text) for r in rows):
+        expected = {'阮阮'+verb+row['author'] for verb in ('回复','repliedto','repliesto')}
+        if any(r['author'] in expected and normalized(r['text'])==normalized(text) for r in rows):
             return
         item = row['item']
         x = max(p[0] for p in item['box'])-3
@@ -136,7 +139,7 @@ class CommentUI(MomentsUI):
             raise ChangedComment('评论发送按钮未启用')
         before_click()
         self.click_label(draft,'发送',g)
-        self.wait_for(lambda o:any(r['author']==expected and normalized(r['text'])==normalized(text)
+        self.wait_for(lambda o:any(r['author'] in expected and normalized(r['text'])==normalized(text)
             for r in self.rows(o,post) or []),'comment-receipt',timeout=18)
 
 
@@ -179,7 +182,7 @@ def observe_comments(state, post, rows):
     if first and post.get('publishedAt') and state.get('startedAt'):
         baseline = datetime.fromisoformat(post['publishedAt']) <= datetime.fromisoformat(state['startedAt'])
     for row in rows:
-        if row['author']=='阮阮' or '回复' in row['author']:
+        if row['author']=='阮阮' or re.search(r'回复|repliedto|repliesto',row['author'],re.I):
             continue
         state['events'].setdefault(comment_key(request_id,row),{'requestId':request_id,
            'author':row['author'],'text':row['text'],'status':'baseline' if baseline else 'pending'})

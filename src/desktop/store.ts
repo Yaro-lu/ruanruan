@@ -1,7 +1,7 @@
 import { memberFamiliarity } from '../group-gateway/familiarity.js';
 import { gatewaySchema, externalRoute, gatewayIncoming, gatewayLease, gatewayAck, gatewayCommandValid, gatewayClientId, type ProcessorCommand } from '../group-gateway/store.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ConversationProfile } from '../conversation.js';
@@ -88,6 +88,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
           id TEXT PRIMARY KEY, account TEXT NOT NULL, client TEXT NOT NULL, fingerprint TEXT NOT NULL,
           payload TEXT NOT NULL, status TEXT NOT NULL, lease_id TEXT, lease_until INTEGER,
           evidence TEXT, error TEXT, UNIQUE(account,client));
+        CREATE INDEX IF NOT EXISTS incoming_status ON incoming(account,status);
+        CREATE INDEX IF NOT EXISTS outgoing_status ON outgoing(account,status);
         CREATE TABLE IF NOT EXISTS ui_lease (
           singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, delivery TEXT NOT NULL,
           expires INTEGER NOT NULL);
@@ -110,6 +112,22 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         const result = fn(db); db.exec('COMMIT'); return result;
       } catch (e) { db.exec('ROLLBACK'); throw e; }
     } finally { db.close(); }
+  }
+  // WAL readers see one committed snapshot without reserving the writer
+  // lock. Bootstrap and expired leases still take the original write path.
+  // Never authorize UI work, mutate the cursor or issue a lease here.
+  function snapshot<T>(fn: (db: DatabaseSync) => T): T {
+    if (!existsSync(path)) return use(fn);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=1000; PRAGMA query_only=ON; BEGIN');
+      const lease = db.prepare('SELECT expires FROM ui_lease WHERE singleton=1').get();
+      if (!lease || Number(lease.expires) > now()) return fn(db);
+    } catch (error) {
+      // Another process might have just created the file, before schema setup.
+      if (!(error instanceof Error) || !/^no such table: /u.test(error.message)) throw error;
+    } finally { db.close(); }
+    return use(fn);
   }
   function exchangeFile(source: string): Buffer {
     const root = realpathSync(config.exchangeDirectory), file = realpathSync(source);
@@ -247,6 +265,9 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
   }
   function takeIncoming(): { seq: number; message: IncomingMessage } | undefined {
     requireDesktopEnabled(config);
+    // An idle poll has nothing to claim. A hit is rechecked inside the
+    // original transaction, including the pause state and actor ordering.
+    if (!snapshot(db => db.prepare("SELECT 1 FROM incoming WHERE account=? AND status='pending' LIMIT 1").get(config.accountId))) return;
     return use(db => {
       if (pauseState(db) || sendHold(db) || manualControlState(config.queueDirectory).active) return undefined;
       const waitingActors=new Set<string>();
@@ -290,7 +311,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       .run(found.source,now()));
     return found;
   }
-  function mediaRequests() { return use(db=>db.prepare("SELECT source FROM media_requests WHERE status='pending' ORDER BY requested LIMIT 4").all().map(row=>String(row.source))); }
+  function mediaRequests() { return snapshot(db=>db.prepare("SELECT source FROM media_requests WHERE status='pending' ORDER BY requested LIMIT 4").all().map(row=>String(row.source))); }
   function finishMediaRequest(source:string) {use(db=>db.prepare("UPDATE media_requests SET status='done' WHERE source=?").run(source));}
   function enqueue(input: { peerId: string; clientId: string; kind: Kind; text?: string; file?: string;
     context: string; thread?: string; profile: ConversationProfile; processorCommand?:ProcessorCommand; expectedFileSha256?:string; mentionOnly?: boolean; mention?: {username:string;name:string}|null }): DesktopDelivery {
@@ -349,7 +370,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     });
   }
   function getDelivery(id: string) {
-    return use(db => {
+    return snapshot(db => {
       const row = db.prepare('SELECT * FROM outgoing WHERE account=? AND id=?').get(config.accountId, id);
       if (!row) throw new Error('Unknown desktop delivery'); return decode(row);
     });
@@ -597,7 +618,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     });
   }
   function pendingReconciliation() {
-    return use(db => config.database ? db.prepare(`SELECT * FROM (
+    return snapshot(db => config.database ? db.prepare(`SELECT * FROM (
       SELECT outgoing.*, outgoing.rowid AS row_order, COALESCE(json_extract(payload,'$.mediaReceiptDeferredAt'),
         json_extract(payload,'$.imageReceiptDeferredAt')) AS deferred_at
       FROM outgoing WHERE account=? AND status='uncertain'
@@ -612,23 +633,32 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     return db.prepare('DELETE FROM channel_pause WHERE account=?').run(config.accountId);
   }); }
   function readStatus(db: DatabaseSync) {
+    const pause = pauseState(db), hold = sendHold(db), manualControl = manualControlState(config.queueDirectory);
+    const paused = !!(pause || hold) || manualControl.active;
     return { enabled: config.enabled, accountId: config.accountId, ownerBound: !!config.ownerPeerId,
-      exchangeDirectory: config.exchangeDirectory,
-      paused: !!(pauseState(db) || sendHold(db)) || manualControlState(config.queueDirectory).active, alert: pauseState(db) ?? sendHold(db),
-      manualControl:manualControlState(config.queueDirectory),
-      receivePaused: !!pauseState(db), sendPaused: !!(pauseState(db) || sendHold(db)) || manualControlState(config.queueDirectory).active, sendHold: sendHold(db),
+      exchangeDirectory: config.exchangeDirectory, paused, alert: pause ?? hold, manualControl,
+      receivePaused: !!pause, sendPaused: paused, sendHold: hold,
       contactScope: config.multiUser?'identified-chats':'owner-only', contacts: config.contacts,
       incoming: db.prepare('SELECT status,COUNT(*) AS count FROM incoming WHERE account=? GROUP BY status').all(config.accountId),
       outgoing: db.prepare('SELECT status,COUNT(*) AS count FROM outgoing WHERE account=? GROUP BY status').all(config.accountId),
       uiBusy: !!db.prepare('SELECT 1 FROM ui_lease').get() };
   }
-  const status = () => use(readStatus);
+  const status = () => snapshot(readStatus);
   const incomingBatch=(messages:VisibleIncoming[])=>use(db=>{requireReceiving(db);return messages.map(input=>incomingWithDb(input,db));});
   function deliveryByClient(clientId:string) { return use(db=>{
     const row=db.prepare('SELECT * FROM outgoing WHERE account=? AND client=?').get(config.accountId,clientId);
     return row?decode(row):undefined;
   }); }
   function processorCall(processor: string, method: string, args: any): any {
+    if (method === 'events.claim') {
+      const idle = snapshot(db => {
+        if (pauseState(db) || sendHold(db) || manualControlState(config.queueDirectory).active)
+          return { events: [], blocked: true };
+        if (!db.prepare('SELECT 1 FROM processor_events WHERE account=? AND processor=? AND acked=0 LIMIT 1')
+          .get(config.accountId, processor)) return { events: [] };
+      });
+      if (idle) return idle;
+    }
     return use(db => {
       if (method === 'events.claim' && (pauseState(db) || sendHold(db) || manualControlState(config.queueDirectory).active)) return { events: [], blocked: true };
       if (method === 'events.claim') return gatewayLease(db, config.accountId, processor, now(), Math.max(1, Math.min(100, Number(args.limit) || 20)));
@@ -671,7 +701,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       return { roomId: room, processorId: processor, routeRevision: revision };
     });
   }
-  function processorRooms() { return use(db => (db.prepare("SELECT room FROM processor_routes WHERE account=? AND processor!='ruanruan'").all(config.accountId) as any[]).map(r => r.room)); }
+  function processorRooms() { return snapshot(db => (db.prepare("SELECT room FROM processor_routes WHERE account=? AND processor!='ruanruan'").all(config.accountId) as any[]).map(r => r.room)); }
   function processorSend(processor: string, args: any) {
     if (args.accountId !== config.accountId || !['message.send','message.sendAsset'].includes(args.action?.type) || typeof args.requestId !== 'string' || !args.requestId || args.requestId.length > 200) throw Error('INVALID_ARGUMENT');
     const contact = config.contacts.find(c => c.kind === 'group' && c.username === args.roomId);

@@ -35,6 +35,18 @@ def normalized(text):
     return ''.join(unicodedata.normalize('NFKC',str(text)).split())
 
 
+WINDOW_NAMES = {'Weixin':'微信','WeChat':'微信','Moments':'朋友圈',
+                'Select File':'选择文件','Select Files':'选择文件','Open File':'选择文件'}
+CONTROL_NAMES = {
+    '发送':('Send',), '取消':('Cancel',), '公开':('Public',), '发表':('Post',),
+    '谁可以看':('Who Can See','Visible to'), '不保留':('Discard',),
+    '这一刻的想法':('Say something','What’s on your mind', "What's on your mind"),
+    '发表文字':('Post Text',), '文件名':('File name',),
+    '照片未发送':('Photo not sent','Photos not sent'), '发表失败':('Post failed',),
+    '发送失败':('Failed to send',),
+}
+
+
 def center(item):
     points=item['box']
     return tuple(round(sum(p[i] for p in points)/len(points)) for i in (0,1))
@@ -106,16 +118,30 @@ class MomentsUI:
         self.timeline_before=None
 
     def windows(self):
+        # A transient X11 child may disappear between enumeration and xprop.
+        # Only repeat discovery. Never repeat an action on a stale window.
+        for attempt in range(3):
+            try:return self._windows()
+            except wechat_gui.DesktopCommandError as error:
+                if attempt==2 or 'BadWindow' not in error.stderr:raise
+                time.sleep(.12)
+
+    def _windows(self):
         windows={}
         native_main={identifier for identifier,state in wechat_gui.native_window_states() if state=='Normal'}
         for window in control('windows',{})['windows']:
-            if window['title'] not in ('微信','朋友圈','选择文件'):continue
-            if window['title']=='微信' and window['id'] not in native_main:continue
+            title=WINDOW_NAMES.get(window['title'],window['title'])
+            if title not in ('微信','朋友圈','选择文件'):continue
+            if title=='微信' and window['id'] not in native_main:continue
+            if title=='朋友圈':
+                identity=run(BASE+['xprop','-id',window['id'],'WM_CLASS']).decode().strip()
+                if identity!='WM_CLASS(STRING) = "wechat", "wechat"':
+                    raise RuntimeError('Unverified Moments window')
             raw=run(BASE+['xdotool','getwindowgeometry','--shell',window['id']]).decode()
             g={k:int(v) for k,v in (line.split('=',1) for line in raw.splitlines() if '=' in line)
                if k in ('X','Y','WIDTH','HEIGHT')}
-            if window['title'] in windows:raise RuntimeError('Ambiguous '+window['title']+' window')
-            windows[window['title']]={**g,'id':window['id']}
+            if title in windows:raise RuntimeError('Ambiguous '+title+' window')
+            windows[title]={**g,'id':window['id']}
         return windows
 
     def observe(self,label='screen'):
@@ -135,9 +161,13 @@ class MomentsUI:
     @staticmethod
     def find(observation,text,geometry=None,prefix=False):
         matches=[]
+        names=(text,*CONTROL_NAMES.get(text,()))
+        if text.startswith('回复') and len(text)>2:
+            names+=('Reply to '+text[2:],'Reply '+text[2:])
+        wanted=tuple(normalized(name) for name in names)
         for item in observation['items']:
-            value=normalized(item['text']);wanted=normalized(text)
-            if item.get('score',1)<.65 or not (value.startswith(wanted) if prefix else value==wanted):continue
+            value=normalized(item['text'])
+            if item.get('score',1)<.65 or not (value.startswith(wanted) if prefix else value in wanted):continue
             x,y=center(item)
             if geometry and not (geometry['X']<=x<=geometry['X']+geometry['WIDTH']
                                  and geometry['Y']<=y<=geometry['Y']+geometry['HEIGHT']):continue
@@ -316,7 +346,7 @@ class MomentsUI:
                 observed=self.observe('discarded')
             if self.find(observed,'谁可以看',g):raise RuntimeError('The preview editor did not close')
             self.composing=False
-        if '朋友圈' in observed['windows']:
+        if observed['windows'].get('朋友圈')==g:
             control('click',{'x':g['X']+g['WIDTH']-32,'y':g['Y']+24,'capture':False})
         self.owned=False
 

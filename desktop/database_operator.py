@@ -115,7 +115,14 @@ class ReceiptUnmatched(UncertainDelivery):
 
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
+    payload=json.dumps(value,ensure_ascii=False,indent=2)+'\n'
+    if path==STATE/'cursor.json':
+        # Metadata and media polls both return the cursor, even while idle.
+        # Compare the on-disk checkpoint, never a possibly stale process cache.
+        try:
+            if path.stat().st_mode & 0o777 == 0o600 and path.read_text()==payload:return
+        except FileNotFoundError:pass
+    temp=path.with_suffix('.tmp');temp.write_text(payload)
     temp.chmod(0o600);temp.replace(path)
 
 
@@ -576,6 +583,82 @@ def mention_key(name):
     return ''.join(c for c in value if c.isalnum() or c=='_')
 
 
+def punctuation_name(name):
+    return bool(name) and all(unicodedata.category(ch).startswith('P') or ch in '+~^|=$<>' for ch in name)
+
+
+# Linux client picker at the calibrated desktop scale. A single dot is
+# frequently invisible to OCR. Look for the bordered picker anchored above
+# the composer, then for a tiny isolated glyph in its label column. This is
+# a tentative locator only. The exact native chip must still be copied.
+PICKER_SCAN = """
+from PIL import Image
+import sys,json,hashlib
+x,y,w,h=map(int,sys.argv[1:5])
+im=Image.open('/exchange/desktop.png').convert('L')
+def scan():
+    for bottom in range(y+h-142,y+h-135):
+        for left in range(x+225,x+300):
+            ink=im.getpixel((left,bottom))
+            if not 180<=ink<=226 or im.getpixel((left-1,bottom))==ink:continue
+            right=left+169
+            if im.crop((left,bottom,right+1,bottom+1)).getextrema()!=(ink,ink):continue
+            for count in range(5,0,-1):
+                top=bottom-7-count*32
+                edges=[(left,top,right+1,top+1),(left,top,left+1,bottom),(right,top,right+1,bottom)]
+                if any(im.crop(b).getextrema()!=(ink,ink) for b in edges):continue
+                dots=[]
+                labels=[]
+                for row in range(count):
+                    cy=top+20+32*row
+                    label=im.crop((left+36,cy-12,right-11,cy+12)).point(lambda v:255 if v<155 else 0)
+                    labels.append(label.tobytes())
+                    box=label.getbbox()
+                    if box and box[0]<7 and box[1]>=13 and box[2]-box[0]<=4 and box[3]-box[1]<=4:
+                        dots.append(cy)
+                return dict(region=[left,top,170,bottom-top+1],dots=dots,count=count,
+                            page=hashlib.sha256(b''.join(labels)).hexdigest())
+print(json.dumps(scan()))
+"""
+
+
+def picker_page(geometry):
+    args=[str(geometry[k]) for k in ('X','Y','WIDTH','HEIGHT')]
+    return json.loads(run(BASE+['/lsiopy/bin/python3','-c',PICKER_SCAN,*args]))
+
+
+def punctuation_candidate(reader,geometry,mention,members,lease,rect,before,timings):
+    name=mention['name']
+    owners={m['username'] for m in members or [] if name in [m['name'],*(m.get('mentionNames') or [])]}
+    if owners!={mention['username']}:raise RuntimeError('Exact @ member candidate is missing or ambiguous')
+    seen=set()
+    for attempt in range(8):
+        page=picker_page(geometry)
+        if not page or page['page'] in seen:break
+        seen.add(page['page'])
+        left,top,width,height=page['region']
+        rows=set(page['dots'] if name=='.' else [])
+        if not rows:
+            items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':rect,
+                'beforePath':'/exchange/'+before.name},timings)['items']
+            for item in items:
+                box=item.get('box',[])
+                if item['text'].strip()!=name or item.get('score',0)<.8 or len(box)!=4:continue
+                cx=rect[0]+sum(p[0] for p in box)/4
+                cy=rect[1]+sum(p[1] for p in box)/4
+                if left+34<=cx<left+width-6 and top+4<=cy<top+height-4:
+                    rows.add(top+20+32*int((cy-top-4)//32))
+        if len(rows)>1:break
+        if rows:
+            return {'point':(left+52,rows.pop()),'region':page['region'],
+                    'requiresChipCheck':True,'exactNativeName':True}
+        if page['count']<5 or attempt==7:break
+        # Wheel only inside the verified picker. Never use Return to select.
+        run(BASE+['xdotool','mousemove',str(left+85),str(top+85)])
+        control('scroll',{'leaseId':lease,'direction':'down','count':1})
+    raise RuntimeError('Exact @ member candidate is missing or ambiguous')
+
+
 def mention_candidate(items, mention, members=None, render_names=None, *, popup_bottom=None):
     """Resolve one visible label to one member, never by nickname alone.
 
@@ -652,28 +735,37 @@ def select_mention(reader, current, mention, lease, render_names=None, members=N
         height=min(h-220,520)
         rect=[x+60,y+h-140-height,w-60,height]
         items=[]
-        try:
-            items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':rect,
-                'beforePath':'/exchange/'+before.name},timings)['items']
-            candidate=mention_candidate(items,mention,members,render_names,popup_bottom=rect[3])
-        except RuntimeError as error:
-            result=ask_recovery('mention',error,current['geometry'],current['screen'],
-                [{'id':'mention_candidates','x':rect[0],'y':rect[1],'width':rect[2],'height':rect[3]}],
-                observations={'ocrItems':items,'members':members or [],'renderNames':render_names or [name],
-                    'beforeScreenshot':str(before)})
-            if not result or result.get('decision')!='locate' or not result.get('point'):raise
-            owners={member['username'] for member in members or [] if name in
-                [member['name'],*(member.get('mentionNames') or [])]}
-            if owners!={mention['username']}:raise RuntimeError('Model candidate must identify one current member')
-            point=result['point'];relative=[point['x']-rect[0],point['y']-rect[1]]
-            candidate={'box':[relative]*4,'requiresChipCheck':True,'exactNativeName':True}
-        box=candidate['box']
+        if punctuation_name(name):
+            candidate=punctuation_candidate(reader,current['geometry'],mention,members,lease,rect,before,timings)
+        else:
+            try:
+                items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':rect,
+                    'beforePath':'/exchange/'+before.name},timings)['items']
+                candidate=mention_candidate(items,mention,members,render_names,popup_bottom=rect[3])
+            except RuntimeError as error:
+                result=ask_recovery('mention',error,current['geometry'],current['screen'],
+                    [{'id':'mention_candidates','x':rect[0],'y':rect[1],'width':rect[2],'height':rect[3]}],
+                    observations={'ocrItems':items,'members':members or [],'renderNames':render_names or [name],
+                        'beforeScreenshot':str(before)})
+                if not result or result.get('decision')!='locate' or not result.get('point'):raise
+                owners={member['username'] for member in members or [] if name in
+                    [member['name'],*(member.get('mentionNames') or [])]}
+                if owners!={mention['username']}:raise RuntimeError('Model candidate must identify one current member')
+                point=result['point'];relative=[point['x']-rect[0],point['y']-rect[1]]
+                candidate={'box':[relative]*4,'requiresChipCheck':True,'exactNativeName':True}
         names=render_names or [name]
         if draft:draft.expect(['@'+name,*native_prefixes(names)])
         # Refocus the editor without replacing the selected native mention.
-        control_sequence(lease,[{'action':'click','x':round(rect[0]+sum(p[0] for p in box)/4),
-            'y':round(rect[1]+sum(p[1] for p in box)/4)},
-            {'action':'click','x':x+340,'y':y+h-115}],timings)
+        if 'region' in candidate:
+            cx,cy=candidate['point']
+            if not control('click',{'leaseId':lease,'x':cx,'y':cy,'searchRegion':candidate['region']})['clicked']:
+                raise RuntimeError('Native @ picker changed before selection')
+            control('click',{'leaseId':lease,'x':x+340,'y':y+h-115,'capture':False})
+        else:
+            box=candidate['box']
+            control_sequence(lease,[{'action':'click','x':round(rect[0]+sum(p[0] for p in box)/4),
+                'y':round(rect[1]+sum(p[1] for p in box)/4)},
+                {'action':'click','x':x+340,'y':y+h-115}],timings)
         if not verify and not candidate.get('requiresChipCheck'):return
         copied=read_composer(lease).removeprefix('\u2005')
         selected_names=[label for label in names if copied.startswith('@'+label) and copied[len(label)+1:]
@@ -1149,10 +1241,23 @@ def generation_preflight(reader,settings,health):
         print(json.dumps({'event':'generation-preflight-deferred','error':type(error).__name__}),flush=True)
 
 
+def poll_status():
+    """Only status is repeatable. Never retry a delivery, UI action or receipt."""
+    for attempt in range(3):
+        try:return bridge_call('status',{})
+        except RuntimeError as exc:
+            locked=str(exc) in ('database is locked','database table is locked')
+            timed_out=str(exc)=='Desktop bridge response timed out; operation was not replayed'
+            if not (locked or timed_out) or attempt >= (1 if timed_out else 2):raise
+            print(json.dumps({'event':'status-read-delayed','reason':'locked' if locked else 'timeout',
+                              'attempt':attempt+1}),flush=True)
+            time.sleep((.2,.6)[attempt])
+
+
 def send_cycle(reader,settings,health):
     """Batch chat through the database; inspect the GUI when sending needs it."""
     if deployment_held():return .2
-    status=bridge_call('status',{})
+    status=poll_status()
     if status.get('receivePaused',False):return None
     if status.get('sendPaused',status.get('paused')):return .5
     manual_revision=(status.get('manualControl') or {}).get('revision')
@@ -1222,7 +1327,7 @@ def main():
         progress.start()
         database=None;vision=None;stopped=threading.Event();failures=queue.Queue();receiver=None
         try:
-            status=bridge_call('status',{})
+            status=poll_status()
             if status.get('receivePaused',False):
                 progress.update(phase='paused',receiveEnabled=False,sendBlocked=True,
                     blockKind=(status.get('alert') or {}).get('kind','manual'))
@@ -1251,7 +1356,7 @@ def main():
             stable_since=time.monotonic()
             while True:
                 progress.cycle()
-                status=bridge_call('status',{})
+                status=poll_status()
                 if status.get('receivePaused',False):
                     progress.update(phase='paused',receiveEnabled=False,sendBlocked=True,
                         blockKind=(status.get('alert') or {}).get('kind','manual'))

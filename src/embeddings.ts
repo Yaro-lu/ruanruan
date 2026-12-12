@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { ProxyAgent, type Dispatcher } from 'undici';
 import { DATA_DIR } from './constants.js';
 
@@ -8,7 +9,7 @@ export interface EmbeddingConfig {
   // Providers use the OpenAI-compatible /embeddings wire format. Model names
   // and vector spaces are independent of the chat completion provider.
   apiKey: string; baseUrl: string; model: string; dimensions: number;
-  queryTimeoutMs: number; proxyUrl?: string;
+  queryTimeoutMs: number; proxyUrl?: string; queryWorker?: boolean;
   provider?: string; modelRevision?: string;
   documentPrefix?: string; queryPrefix?: string;
   normalization?: 'none' | 'l2'; preprocessingVersion?: string; chunkVersion?: string;
@@ -51,6 +52,7 @@ function readEmbeddingConfig(path: string): EmbeddingConfig | undefined {
     if (config[key] !== undefined && typeof config[key] !== 'string') return;
   if (config.normalization !== undefined && !['none', 'l2'].includes(config.normalization)) return;
   if (config.sendDimensions !== undefined && typeof config.sendDimensions !== 'boolean') return;
+  if (config.queryWorker !== undefined && typeof config.queryWorker !== 'boolean') return;
   if (config.maxDistance !== undefined && (!Number.isFinite(config.maxDistance) || config.maxDistance < 0 || config.maxDistance > 2)) return;
   if (config.indexBatchSize !== undefined && (!Number.isInteger(config.indexBatchSize) || config.indexBatchSize < 1 || config.indexBatchSize > 64)) return;
   embeddingProfile(config);
@@ -91,7 +93,9 @@ export function createEmbedder(config: EmbeddingConfig, request: typeof fetch = 
       } catch { throw new EmbeddingError(signal?.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'network'); }
       // Never include response bodies, request headers or provider credentials in errors.
       if (!response.ok) throw new EmbeddingError(`http_${response.status}`);
-      const body = await response.json() as { data?: { index: number; embedding: number[] }[]; usage?: Record<string,unknown>&{ total_tokens?: number } };
+      const body = await response.json().catch(() => {
+        throw new EmbeddingError(signal?.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'invalid_response');
+      }) as { data?: { index: number; embedding: number[] }[]; usage?: Record<string,unknown>&{ total_tokens?: number } };
       const rows = body.data?.slice().sort((a, b) => a.index - b.index);
       if (rows?.length !== input.length || rows.some((row, i) => row.index !== i || !Array.isArray(row.embedding)
         || row.embedding.length !== profile.dimensions || !row.embedding.every(Number.isFinite)
@@ -113,4 +117,35 @@ class EmbeddingError extends Error {
 }
 export function embeddingErrorCode(error: unknown): string {
   return error instanceof EmbeddingError ? error.code : 'invalid_response';
+}
+
+type Encoded = Awaited<ReturnType<ReturnType<typeof createEmbedder>['embed']>>;
+
+// Chat workers also assemble facts and conversation history synchronously.
+// Keep DNS, TLS and the HTTP deadline independent of those SQLite reads.
+export async function encodeQuery(config: EmbeddingConfig, text: string, signal: AbortSignal | undefined,
+  timing: { requestMs: number; resultWaitMs: number }): Promise<Encoded> {
+  if (signal?.aborted) throw new EmbeddingError('cancelled');
+  if (!config.queryWorker) {
+    const client = createEmbedder(config), start = performance.now();
+    try { return await client.embed([text], config.queryTimeoutMs, signal, 'query'); }
+    finally { timing.requestMs = performance.now() - start; await client.close(); }
+  }
+  const worker = new Worker(new URL('./embedding-query-worker.js', import.meta.url), {
+    workerData: { config, text }, execArgv: [],
+  });
+  return new Promise<Encoded>((resolve, reject) => {
+    const stop = () => reject(new EmbeddingError('cancelled'));
+    const timer = setTimeout(() => reject(new EmbeddingError('timeout')), config.queryTimeoutMs + 1000);
+    signal?.addEventListener('abort', stop, { once: true });
+    worker.once('message', message => {
+      timing.requestMs = message.requestMs;
+      timing.resultWaitMs = Math.max(0, performance.now() - message.finishedAt);
+      if (message.error) reject(new EmbeddingError(message.error));
+      else resolve(message.result);
+    });
+    worker.once('error', () => reject(new EmbeddingError('worker_error')));
+    worker.once('exit', () => reject(new EmbeddingError('worker_exit')));
+    worker.once('exit', () => { clearTimeout(timer); signal?.removeEventListener('abort', stop); });
+  }).finally(() => { void worker.terminate(); });
 }

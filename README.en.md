@@ -1,4 +1,4 @@
-# Ruanruan V1.2.2
+# Ruanruan V1.2.3
 
 [简体中文](README.md) | **English**
 
@@ -8,13 +8,13 @@ Ruanruan reads new messages from the official Linux WeChat client and sends repl
 
 [Models and APIs](#model-integration-and-recommendations) · [Before deployment](#before-you-deploy) · [Deployment sequence](#deployment-sequence) · [AI deployment prompt](#copy-into-codex-or-another-coding-agent) · [Conversation examples](#conversation-examples)
 
-**V1.2.2 · 2026-12-07 · Persona V2.** This release fixes group titles, native mentions, Moments windows and review timeouts, aligns generation and review, and adds an optional group processor interface. New installations start with an empty database. [Update notes in Chinese](docs/UPDATES.md) · [Version history](docs/CHANGELOG.en.md) · [Database setup](docs/DATABASE.en.md) · [Deployment](docs/DEPLOYMENT.en.md)
+**V1.2.3 · 2026-12-13 · Persona V2.** This release reduces idle memory writes and queue contention, fixes native mentions for punctuation-only names and Moments detection in English and Chinese, and adds optional offline alerts. New installations start with an empty database. [Update notes in Chinese](docs/UPDATES.md) · [Version history](docs/CHANGELOG.en.md) · [Database setup](docs/DATABASE.en.md) · [Deployment](docs/DEPLOYMENT.en.md)
 
 ## Model integration and recommendations
 
 ### Which model runs where
 
-These are the V1.2.2 role examples and a deployed API configuration. Check model IDs, reasoning settings and the fast tier against your provider. In API mode, M1 and M3 reach the selected provider through the local Codex runner and use that API account. With the Codex backend selected, generation uses the signed-in account. [Role configuration](character-models.example.json)
+These are the V1.2.3 role examples and a deployed API configuration. Check model IDs, reasoning settings and the fast tier against your provider. In API mode, M1 and M3 reach the selected provider through the local Codex runner and use that API account. With the Codex backend selected, generation uses the signed-in account. [Role configuration](character-models.example.json)
 
 | Stage | Reference model and settings | When and how it runs |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ For a fresh install on x86_64 Linux, clone the repository as the user that will 
 ### Copy into Codex or another coding agent
 
 ```text
-Deploy V1.2.2 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
+Deploy V1.2.3 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
 1. Detect an existing installation and inspect runtimes, disk, memory, ports and Docker networks. Initialize fresh private data for a new install, or back up an existing one. Scope changes to this project.
 2. List the WeChat login, owner binding, model endpoint and optional services I need. Give me the local credential filenames and permissions so I can enter secrets on the host. Configure M0–M3 from the role example and report the effective provider, model, effort and transport.
 3. Install dependencies, build the desktop and run offline checks against temporary data. Configure persona V2, data paths, subnet, systemd and manual takeover. Start the login desktop and give me the local access URL.

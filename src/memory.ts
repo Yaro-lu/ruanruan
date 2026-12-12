@@ -1,3 +1,4 @@
+import { memoryIndexChanges } from './memory-index-queue.js';
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync,existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -114,7 +115,7 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
   const continuity = createContinuityStore(dir);
   const identityAccount=person?{platform:person.platform??'wechat',channelAccountId:person.accountId,actorId:person.actorId} as const:undefined;
   const identities=person?createIdentityStore(root??DATA_DIR):undefined;
-  const personIdentity=identityAccount?identities!.observe(identityAccount):undefined;
+  const personIdentity=identityAccount?identities!.ensure(identityAccount):undefined;
   const personDirectory=personIdentity?memoryDirectory(personIdentity.storageKey,join(root??DATA_DIR,'people')):dir;
   const relationship = createRelationshipStore(personDirectory,person?.audience);
   let lifeStore: ReturnType<typeof createLifeStore> | undefined;
@@ -137,7 +138,7 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
     try {if(JSON.parse(readFileSync(importedPath,'utf8')).signature===signature)return;} catch(error) {if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
     for(const note of legacy) {
       const legacy=/^participant:([^:]+):/u.exec(note.fact?.subject??'');
-      const speaker=legacy&&identityAccount?identities!.observe({...identityAccount,actorId:legacy[1]}).id:factContext.ownSubject;
+      const speaker=legacy&&identityAccount?identities!.ensure({...identityAccount,actorId:legacy[1]}).id:factContext.ownSubject;
       factContext.store.importLegacy([note],{scope:factContext.scope,subjectId:speaker,speakerId:speaker,
         resolveSubject:subject=>factContext.subject(subject)});
     }
@@ -185,7 +186,7 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
   function semantic(peerId: string, after = 0, conversationDirectory?: string) {
     const journal = createConversationStore(accountId, peerId, conversationDirectory);
     const index = createSemanticMemory(dir, peerId);
-    function refresh() {
+    function refresh(maintain = true) {
       const started = performance.now(), state = load();
       importFacts(state);
       const documents: MemoryDocument[] = [];
@@ -200,7 +201,7 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
       const revision = createHash('sha256').update(JSON.stringify([journal.sourceRevision(), state.forgotten])).digest('hex');
       const result = index.syncConversation({ after, revision, latestSequence: journal.latestSequence(),
         since: (sequence, limit) => journal.since(sequence, limit), documents, forgotten: state.forgotten });
-      index.maintenance();
+      if (maintain) index.maintenance();
       return { ...result, elapsedMs: performance.now() - started };
     }
     function validate(documents: MemoryDocument[]): MemoryDocument[] {
@@ -239,9 +240,9 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
         return [];
       });
     }
-    return { ...index, refresh,
+    return { ...index, refresh: () => refresh(),
       search: (query: string, options: Parameters<typeof index.search>[1] = {}) => index.search(query, { ...options, validate }),
-      index: async (...args: Parameters<typeof index.index>) => { refresh(); return index.index(...args); },
+      index: async (...args: Parameters<typeof index.index>) => { refresh(false); return index.index(...args); },
     };
   }
   function recallEvents(query: string, history = false) {
@@ -278,6 +279,7 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
     state.notes=state.notes.filter(note=>!note.expiresAt||Date.parse(note.expiresAt)>Date.now());
     atomicJson(statePath, state);
     importFacts(state);
+    if (!root && scope === 'companion') memoryIndexChanges.emit('changed', accountId);
   }
   function archive(session: Session, reason: string) {
     const state = load();

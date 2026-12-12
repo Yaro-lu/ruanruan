@@ -88,13 +88,24 @@ def _result(record,path,config):
 def _deliver(record,path,config,now):
     if record['status'] not in ('accepted','uncertain','blocked','expired'):
         expiry=record.get('expiresAt',record.get('createdAt',now)+config.get('maxPendingAgeSeconds',1800))
-        valid=now<=expiry
+        watch=record.get('watchGuard')
+        # A current outage remains actionable while its incident is active.
+        # Login images and ordinary notices retain their original time limits.
+        retain=record.get('retainWhileActive') is True and isinstance(watch,dict) and not record.get('attachmentPath')
+        valid=retain or now<=expiry
         guard=record.get('loginGuard')
         if guard:
             try:
                 state=json.loads(Path(guard['statePath']).read_text())
                 valid=valid and state.get('episode')==guard['episode'] and state.get('stage') in ('qr','phone','unavailable')
             except (OSError,ValueError,KeyError):valid=False
+        if watch is not None:
+            valid=valid and config.get('watchDesktop') is True and config.get('enabled') is not False
+            try:
+                state=json.loads(Path(watch['path']).read_text())
+                entry=state.get(watch['key']) if isinstance(state,dict) else None
+                valid=valid and isinstance(entry,dict) and entry.get('episode')==watch['episode']
+            except (OSError,ValueError,KeyError,TypeError):valid=False
         if not valid:
             record.update(status='expired',error='提醒已过期或故障已恢复，不补发旧通知')
             _save(path,record)
@@ -229,12 +240,22 @@ def recover_retained(settings_path,config):
         except (OSError,ValueError,KeyError,TypeError):continue
 
 
+def retry_from_settings(settings_path,config):
+    if config.get('enabled') is not False and config.get('watchDesktop') is True and config.get('accountId'):
+        from queue_watchdog import check_queues
+        try:
+            check_queues(settings_path.parent,config,_save,_queue)
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            print('Queue watchdog check failed: '+type(error).__name__,file=sys.stderr)
+    recover_retained(settings_path,config)
+    return retry_notifications(config)
+
+
 if __name__=='__main__':
     if len(sys.argv)!=3 or sys.argv[1] not in ('runtime','retry'):raise SystemExit('Use runtime|retry SETTINGS_PATH')
     settings=json.loads(Path(sys.argv[2]).read_text())
     config=settings['securityNotifications']
     if sys.argv[1]=='retry':
-        recover_retained(sys.argv[2],config)
-        result=retry_notifications(config)
+        result=retry_from_settings(Path(sys.argv[2]).resolve(),config)
     else:result=notify_runtime(json.load(sys.stdin),config)
     print(json.dumps(result,ensure_ascii=False))

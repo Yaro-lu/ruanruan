@@ -1,3 +1,4 @@
+import { memoryIndexChanges } from './memory-index-queue.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, openSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -124,7 +125,7 @@ export function createConversationStore(accountId: string, peerId: string, direc
       const retained = filterRoomMessagesForMemoryReset(payload.chatContext.conversationId, [row], directory);
       if (!retained.length || retained[0].replyTo !== row.replyTo) payload.memoryPolicy = { excludeFromLongTerm: true, source: 'person_reset' };
     }
-    use(db => {
+    const changed = use(db => {
       const inserted = db.prepare('INSERT OR IGNORE INTO messages(id,at,direction,text,payload) VALUES(?,?,?,?,?)')
         .run(id, at, direction, messageText(message), JSON.stringify(payload));
       if (knownToThread) db.prepare('INSERT OR IGNORE INTO seen VALUES(?,?)').run(knownToThread, id);
@@ -132,16 +133,22 @@ export function createConversationStore(accountId: string, peerId: string, direc
         const previous = db.prepare('SELECT profile FROM contexts WHERE message_id=?').get(id);
         db.prepare('INSERT INTO contexts VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET profile=excluded.profile WHERE profile<>excluded.profile').run(id, profile);
         if (!inserted.changes && !previous) db.prepare("UPDATE source_meta SET value=value+1 WHERE key='revision'").run();
+        if (previous?.profile !== profile) return true;
       }
+      return !!inserted.changes;
     });
+    if (changed && directory === DATA_DIR) memoryIndexChanges.emit('changed', accountId);
     return id;
   }
   function setProfile(ids: string[], profile: ConversationProfile) {
+    let changed = false;
     use(db => { for (const id of ids) {
       const previous = db.prepare('SELECT profile FROM contexts WHERE message_id=?').get(id);
       db.prepare('INSERT INTO contexts VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET profile=excluded.profile WHERE profile<>excluded.profile').run(id, profile);
       if (!previous) db.prepare("UPDATE source_meta SET value=value+1 WHERE key='revision'").run();
+      if (previous?.profile !== profile) changed = true;
     } });
+    if (changed && directory === DATA_DIR) memoryIndexChanges.emit('changed', accountId);
   }
   const sourceRevision = () => use(db => Number(db.prepare("SELECT value FROM source_meta WHERE key='revision'").get()!.value));
   const projection = 'messages.*, (SELECT profile FROM contexts WHERE message_id=messages.id) AS profile';
