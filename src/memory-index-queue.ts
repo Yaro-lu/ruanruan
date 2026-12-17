@@ -1,3 +1,5 @@
+import type {RevisionQueue,SyncHandler} from './memory-sync.js';
+import {drainChanges} from './memory-sync.js';
 import { EventEmitter } from 'node:events';
 
 // Only the bridge subscribes. Worker processes and offline tools can update the
@@ -99,4 +101,13 @@ export function createMemoryIndexQueue(options: Options) {
       entries.clear();
     },
   };
+}
+
+// Reuse the normal 30s batching, foreground cancellation and 30min reconciliation.
+// A wake-up is only a hint. Each pass consults the durable source, including on restart.
+export async function reconcileChanges(queues:RevisionQueue[],signal:AbortSignal,apply:SyncHandler,
+    alert:Parameters<typeof drainChanges>[3]){
+  const pending=queues.filter(q=>q.status().pending>0);
+  if(!pending.length || signal.aborted)return {advanced:0,pending:0,more:signal.aborted,blocked:0};
+  return drainChanges(pending,signal,apply,alert);
 }

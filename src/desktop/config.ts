@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
 export const DESKTOP_DIR = join(homedir(), '.wechat-codex-desktop');
-export interface ContactProfile { wechatId?:string; nickname?:string; roomNickname?:string; remark?:string }
+export interface ContactProfile { gender?:"男"|"女"; genderSource?:"moments"; wechatId?:string; nickname?:string; roomNickname?:string; remark?:string }
 export interface DesktopContact {
   peerId: string;
   uiLabel: string;

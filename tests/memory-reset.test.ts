@@ -158,3 +158,46 @@ test('reset forgets per-person scores and pending pictures while preserving worl
  assert.deepEqual(metrics.snapshot(other,at).relationship,otherBefore);assert.deepEqual(metrics.snapshot(undefined,at),before);assert.deepEqual(metrics.ledger(),ledger);
  assert.deepEqual(q.list().map(j=>j.accountId),[f.other.accountId]);
 });
+
+test('T14/T15 operator reset checks the frozen profile before stopping workers and records erasure in both domains',async t=>{
+  const {createMemoryEventStore}=await import('../src/memory-events.js');
+  const {pinRevisionProfile}=await import('../src/memory-changes.js');
+  const {DatabaseSync}=await import('node:sqlite');
+  const f=fixture(),directory=f.directory,scope={kind:'private' as const,id:f.account.accountId};
+  const env=process.env.WCB_MEMORY_REVISIONS_FILE;
+  t.after(()=>{if(env===undefined)delete process.env.WCB_MEMORY_REVISIONS_FILE;else process.env.WCB_MEMORY_REVISIONS_FILE=env;});
+  const file=join(directory,'profile.json');
+  process.env.WCB_MEMORY_REVISIONS_FILE=file;
+  const attributes=[{key:'color',names:['颜色'],single:true}];
+  const policy={attributes,scope,actor:'owner'};
+  const configure=(readOnly:boolean)=>writeFileSync(file,JSON.stringify({version:1,rules:[{
+    account:f.account.accountId,directory,attributes,readOnly}]}));
+  configure(false);
+  const facts=createMemoryFactStore(directory,policy);
+  const events=createMemoryEventStore(directory,policy);
+  facts.migrateRevisions();events.migrateRevisions();
+  pinRevisionProfile(f.account.accountId,directory);
+  const source={messageId:'evidence',speakerId:'owner',at:'2026-01-01T00:00:00Z',quote:'offline'};
+  facts.upsert({subjectId:'owner',attribute:'颜色',value:'green',source,scope});
+  const ev=events.apply(scope,{action:'create',participants:['owner'],title:'sample',detail:'synthetic',source,reinforce:false});
+  configure(true);
+  let stopped=0;
+  assert.throws(()=>resetCompanionData(f.account,directory,()=>stopped++),/read-only/);
+  assert.equal(stopped,0);
+  assert.equal(facts.search({scope}).length,1);
+  assert.ok(events.get(ev.id,scope));
+  configure(false);
+  assert.equal(resetCompanionData(f.account,directory).factsForgotten,1);
+  assert.equal(events.get(ev.id,scope),undefined);
+  assert.equal(facts.search({scope}).length,0);
+  assert.equal(resetCompanionData(f.account,directory).factsForgotten,0);
+  for(const file of [facts.path,events.path]){
+    const db=new DatabaseSync(file,{readOnly:true});
+    try{
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM rr_revisions WHERE action='forget'").get()?.n,1);
+      assert.equal(db.prepare('SELECT COUNT(*) n FROM rr_barriers').get()?.n,1);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM rr_outbox WHERE version=2").get()?.n,4);
+      assert.equal(db.prepare("SELECT COUNT(DISTINCT actor_ref) n FROM rr_revisions").get()?.n,2);
+    }finally{db.close();}
+  }
+});

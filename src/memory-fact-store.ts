@@ -1,3 +1,5 @@
+import { requireRevisionWriter, stageCorrection, changeFact, attributeOf, visibleFact, type FactChange, type RevisionPolicy } from './memory-changes.js';
+import { migrateRevisions, commitRevision, head, slotOf, fingerprint } from './memory-revisions.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -71,13 +73,18 @@ const constraintAttribute = /过敏|忌口|禁忌|不能吃|饮食限制|健康�
 
 // This is the authoritative fact store, not an embedding index. Every row and
 // every source keeps its original audience even when accounts share a person ID.
-export function createMemoryFactStore(directory: string) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+export function createMemoryFactStore(directory: string, policy?:RevisionPolicy) {
   const path = join(directory, 'memory-facts.sqlite3');
-  try { closeSync(openSync(path, 'wx', 0o600)); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  if(policy?.readOnly){
+    if(!existsSync(path))throw Error('Missing protected fact database');
+  }else{
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    try { closeSync(openSync(path, 'wx', 0o600)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
   }
   function use<T>(fn: (db: DatabaseSync) => T): T {
+    requireRevisionWriter(policy);
     const db = new DatabaseSync(path);
     try {
       db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
@@ -140,9 +147,10 @@ export function createMemoryFactStore(directory: string) {
     db.prepare("UPDATE fact_meta SET value=value+1 WHERE key='revision'").run();
     return Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value);
   }
-  function readFact(db: DatabaseSync, row: any): StoredMemoryFact {
+  function readFact(db: DatabaseSync, row: any, sourceAt?:string): StoredMemoryFact {
     const sources = db.prepare(`SELECT message_id, speaker_id, at, quote FROM fact_sources
-      WHERE fact_id=? ORDER BY at DESC, source_key LIMIT 8`).all(row.id).map(source => ({
+      WHERE fact_id=? ${sourceAt?'AND at<=?':''} ORDER BY at DESC, source_key LIMIT 8`)
+      .all(row.id,...(sourceAt?[sourceAt]:[])).map(source => ({
       messageId: String(source.message_id), at: String(source.at), quote: String(source.quote),
       ...(source.speaker_id ? { speakerId: String(source.speaker_id) } : {}),
     }));
@@ -151,6 +159,7 @@ export function createMemoryFactStore(directory: string) {
     const importance = lifecycle ? Number(lifecycle.importance) : undefined;
     const priorSources: FactSource[] = String(row.attribute).startsWith('legacy:') ? db.prepare(`SELECT DISTINCT s.message_id,s.at,s.quote,s.speaker_id
       FROM fact_sources s JOIN fact_legacy l ON l.fact_id=s.fact_id WHERE l.scope_key=? AND l.legacy_id=? AND s.fact_id!=?
+      AND NOT EXISTS (SELECT 1 FROM facts p WHERE p.id=s.fact_id AND p.status IN ('forgotten','retracted'))
       AND s.quote!='' AND s.at<=? ORDER BY s.at DESC LIMIT 8`).all(row.scope_key, String(row.attribute).slice(7), row.id, row.recorded_at)
       .map(source => ({ messageId: String(source.message_id), at: String(source.at), quote: String(source.quote), speakerId: String(source.speaker_id) })) : [];
     return {
@@ -169,7 +178,7 @@ export function createMemoryFactStore(directory: string) {
     const insert = db.prepare('INSERT OR IGNORE INTO fact_terms VALUES(?,?,?)');
     for (const term of new Set([...words(text), ...topics.map(topic => `topic:${topic}`)])) insert.run(scope, term, id);
   }
-  function write(db: DatabaseSync, input: FactInput): FactWriteResult {
+  function write(db: DatabaseSync, input: FactInput, distinct=false): FactWriteResult {
     const key = scopeKey(input.scope), subject = clean(input.subjectId, 'subject', 256);
     const attribute = clean(input.attribute, 'attribute', 160); clean(input.value, 'value'); const value = input.value.trim();
     const assertion = input.assertion ?? 'fact';
@@ -210,7 +219,7 @@ export function createMemoryFactStore(directory: string) {
       ORDER BY valid_from DESC LIMIT 1`).get(key, subject, attribute, value, assertion, validTo ?? '');
     // A different value stays alongside the old one unless a caller has supplied
     // an explicit correction. Location observations never imply a house move.
-    const existing = matching && (!previous || previous.id === matching.id) ? matching : undefined;
+    const existing = !distinct && matching && (!previous || previous.id === matching.id) ? matching : undefined;
     const id = existing ? String(existing.id) : `mf_${randomUUID()}`, revision = bump(db);
     const mergedTopics = [...new Set([...(existing ? JSON.parse(String(existing.topics_json)) as string[] : []), ...topics])].slice(0, 16);
     if (existing) {
@@ -231,7 +240,25 @@ export function createMemoryFactStore(directory: string) {
     indexTerms(db, id, key, `${input.subjectName ?? ''} ${attribute} ${value} ${mergedTopics.join(' ')} ${attribute.startsWith('legacy:') ? db.prepare('SELECT quote FROM fact_sources WHERE fact_id IN (SELECT fact_id FROM fact_legacy WHERE scope_key=? AND legacy_id=?)').all(key, input.legacyId ?? '').map(row => row.quote).join(' ') : ''}`, mergedTopics);
     return { action: existing ? 'merged' : 'created', fact: readFact(db, db.prepare('SELECT * FROM facts WHERE id=?').get(id)) };
   }
-  function upsert(input: FactInput): FactWriteResult { return use(db => transaction(db, () => write(db, input))); }
+  function apply(db:DatabaseSync,input:FactInput,change?:FactChange):FactWriteResult {
+    if(!policy){
+      if(change)throw Error('Memory revisions disabled');
+      return write(db,input);
+    }
+    return changeFact(db,policy,input,change,{
+      read:row=>readFact(db,row),bump:()=>bump(db),write:(f,distinct)=>write(db,f,distinct)
+    });
+  }
+  function reserveCorrection(input:FactInput) {
+    if(!policy)throw Error('Memory revisions disabled');
+    return use(db=>transaction(db,()=>stageCorrection(db,policy,input)));
+  }
+  function upsert(input: FactInput): FactWriteResult { return use(db => transaction(db, () => apply(db,input))); }
+  function revise(input: FactInput, change:FactChange) { return use(db=>transaction(db,()=>apply(db,input,change))); }
+  function version(subject:string,attribute:string) {
+    if(!policy)throw Error('Memory revisions disabled');
+    return read(db=>head(db,scopeKey(policy.scope),slotOf(subject,attributeOf(policy,attribute).key)),0);
+  }
   function selection(query: FactQuery) {
     const scopes = queryScopes(query), clauses = [`f.scope_key IN (${placeholders(scopes)})`], params: SQLInputValue[] = [...scopes];
     if (query.subjectIds) {
@@ -248,30 +275,72 @@ export function createMemoryFactStore(directory: string) {
       const at = date(query.at ?? new Date().toISOString(), 'query time');
       // A plan is useful before the scheduled date. Facts still obey their
       // validity window; a recorded future plan is not a current activity.
-      clauses.push("((f.assertion='plan' AND f.recorded_at<=? AND ((SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id) IS NULL OR (SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id)>?) AND (f.status='active' OR (SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id) IS NOT NULL)) OR (f.assertion!='plan' AND f.valid_from<=? AND (f.valid_to IS NULL OR f.valid_to>?)))"); params.push(at, at, at, at);
+      clauses.push("((f.assertion='plan' AND (f.valid_to IS NULL OR f.valid_to>?) AND f.recorded_at<=? AND ((SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id) IS NULL OR (SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id)>?) AND (f.status='active' OR (SELECT recorded_until FROM fact_lifecycle WHERE fact_id=f.id) IS NOT NULL)) OR (f.assertion!='plan' AND f.valid_from<=? AND (f.valid_to IS NULL OR f.valid_to>?)))"); params.push(at, at, at, at, at);
     }
     return { clauses, params, scopes };
   }
-  function select(db: DatabaseSync, query: FactQuery, stable = false, all = false): StoredMemoryFact[] {
+  function select(db: DatabaseSync, query: FactQuery, stable = false, all = false, view = false, fields?:readonly string[]): StoredMemoryFact[] {
     const { clauses, params } = selection(query);
     const terms = words(query.query ?? ''), topics = query.topics ?? [];
     if (stable) { clauses.push("f.stable=1 AND f.assertion='fact'"); }
     const lookup = [...terms, ...topics.map(topic => `topic:${topic}`)];
     if (lookup.length) {
-      clauses.push(`EXISTS(SELECT 1 FROM fact_terms t WHERE t.fact_id=f.id AND t.scope_key=f.scope_key AND t.term IN (${placeholders(lookup)}))`);
+      const matches=['EXISTS(SELECT 1 FROM fact_terms t WHERE t.fact_id=f.id AND t.scope_key=f.scope_key AND t.term IN ('+placeholders(lookup)+'))'];
       params.push(...lookup);
+      if(view && policy && query.query){
+        const aliases=policy.attributes.flatMap(rule=>{
+          const names=attributeOf(policy,rule.key).names;
+          return names.some(n=>query.query!.includes(n))?names:[];
+        });
+        matches.push('instr(?,f.attribute)>0');params.push(query.query);
+        if(aliases.length){matches.push('f.attribute IN ('+placeholders(aliases)+')');params.push(...aliases);}
+      }
+      clauses.push('('+matches.join(' OR ')+')');
+    }
+    if(view && policy && fields){
+      const names=[...new Set(fields.flatMap(key=>attributeOf(policy,key).names))];
+      clauses.push(names.length?'f.attribute IN ('+placeholders(names)+')':'0');
+      params.push(...names);
+    }
+    // A protected snapshot needs at least one admissible citation as of the
+    // requested instant. Effective time alone can include later corrections.
+    const sourceAt=view && query.at ? date(query.at,'citation cutoff'):undefined;
+    if(sourceAt){
+      clauses.push('EXISTS(SELECT 1 FROM fact_sources cited WHERE cited.fact_id=f.id AND cited.at<=?)');
+      params.push(sourceAt);
     }
     const limit = Math.min(1000, Math.max(1, Math.floor(query.limit ?? 20)));
     const score = lookup.length ? `(SELECT COUNT(*) FROM fact_terms t WHERE t.fact_id=f.id AND t.term IN (${placeholders(lookup)})) DESC,` : '';
-    return db.prepare(`SELECT f.* FROM facts f WHERE ${clauses.join(' AND ')}
-      ORDER BY ${score} f.stable DESC,f.recorded_at DESC,f.id LIMIT ?`).all(...params, ...lookup, all && query.limit === undefined ? -1 : limit).map(row => readFact(db, row));
+    const unbounded=all && query.limit===undefined;
+    const rows=db.prepare(`SELECT f.* FROM facts f WHERE ${clauses.join(' AND ')}
+      ORDER BY ${score} f.stable DESC,f.recorded_at DESC,f.id LIMIT ?`)
+      .iterate(...params,...lookup,policy||unbounded?-1:limit);
+    // Iterate in relevance order. Suppressed rows do not consume the limit,
+    // and unrelated low-ranking facts no longer load every citation.
+    const found:StoredMemoryFact[]=[];
+    for(const row of rows){
+      const fact=readFact(db,row,sourceAt);
+      if (sourceAt && fact.priorSources) fact.priorSources = fact.priorSources.filter(s => s.at <= sourceAt);
+      if(policy&&!visibleFact(db,policy,fact,query.at,query.includeHistory))continue;
+      found.push(fact);
+      if(!unbounded && found.length===limit)break;
+    }
+    return found;
   }
   const search = (query: FactQuery) => read(db => select(db, query), []);
+  // The conversational tool may only cite testimony already available at
+  // that instant. Administrative search keeps the corrected effective timeline.
+  const citedAt = (query: FactQuery) => read(db => select(db, query, false, false, true), []);
+  const forView = (query: FactQuery, fields?:readonly string[]) => {
+    if(!policy)throw Error('Protected view requires a profile');
+    return read(db=>select(db,query,false,false,true,fields),[]);
+  };
   const get = (id: string, query: FactQuery) => search({ ...query, ids: [id], includeHistory: query.includeHistory ?? true, limit: 1 })[0];
   // Call with resolved participants and no keyword to obtain a small set of
   // stable constraints even when a new message never says "remember".
   const constraints = (query: FactQuery) => read(db => select(db, query, true), []);
   function importLegacy(notes: LegacyFactNote[], context: LegacyFactContext) {
+    if(policy?.forward)throw Error('Legacy import disabled');
     return use(db => transaction(db, () => {
       const result = { imported: 0, merged: 0, skipped: 0, suppressed: 0 };
       const key = scopeKey(context.scope);
@@ -296,6 +365,16 @@ export function createMemoryFactStore(directory: string) {
           const next = latest && String(latest.valid_from) > at ? db.prepare(`SELECT f.* FROM fact_legacy l JOIN facts f ON f.id=l.fact_id
             WHERE l.scope_key=? AND l.legacy_id=? AND f.subject_id=? AND f.attribute=? AND f.status!='forgotten'
               AND f.valid_from>? ORDER BY f.valid_from LIMIT 1`).get(key, note.id, subjectId, attribute, at) : undefined;
+          if(policy) {
+            const target=slotOf(subjectId,attributeOf(policy,attribute).key);
+            const outcome=apply(db,{scope:context.scope,subjectId,attribute,value:version.value,recordedAt:note.updatedAt,
+              source:{...version.source,speakerId},legacyId:note.id},
+              {action:'shelve',legacy:true,expected:head(db,key,target)});
+            if(outcome.action==='suppressed')result.suppressed++;
+            else if(outcome.action==='duplicate')result.skipped++;
+            else result.imported++;
+            continue;
+          }
           const outcome = write(db, { scope: context.scope, subjectId,
             subjectName: label === 'user' ? context.subjectName : label,
             attribute, value: version.value, assertion, recordedAt: note.updatedAt,
@@ -322,13 +401,18 @@ export function createMemoryFactStore(directory: string) {
   function forget(query: FactForgetQuery) {
     return use(db => transaction(db, () => {
       const scopes=queryScopes(query);
+      if(policy){
+        if(scopes.length!==1 || scopes[0]!==scopeKey(policy.scope) || query.subjectIds?.some(id=>id!==policy.actor))
+          throw Error('Cannot forget another person');
+        query={...query,subjectIds:[policy.actor],attributes:query.attributes?.flatMap(name=>attributeOf(policy,name).names)};
+      }
       if(query.eventId&&scopes.every(key=>db.prepare('SELECT 1 FROM fact_forget_events WHERE scope_key=? AND event_id=?').get(key,query.eventId!))) {
         return {ids:[] as string[],documentIds:[] as string[],sourceMessageIds:[] as string[],count:0,
           revision:Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value)};
       }
       const { clauses, params } = selection({ ...query, ids: undefined, includeHistory: true });
       const forgottenAt = date(query.recordedAt ?? new Date().toISOString(), 'forget time');
-      if(query.eventId) {
+      if(query.eventId && !policy) {
         clauses.push('NOT EXISTS(SELECT 1 FROM fact_sources fresh WHERE fresh.fact_id=f.id AND fresh.at>?)');
         params.push(forgottenAt);
       }
@@ -347,22 +431,51 @@ export function createMemoryFactStore(directory: string) {
       if (!selectors.length) throw Error('Forgetting requires fact IDs, legacy IDs, source IDs or attributes');
       clauses.push(`(${selectors.join(' OR ')})`); params.push(...selectorParams);
       const targets = db.prepare(`SELECT f.* FROM facts f WHERE ${clauses.join(' AND ')}`).all(...params);
+      if(policy?.forward && targets.some(row=>db.prepare('SELECT 1 FROM facts WHERE id=? AND rowid<=?').get(row.id,policy.forward!.facts)))
+        throw Error('Historical fact is read-only');
       const requestedSlots=query.subjectIds?.length&&query.attributes?.length
         ?scopes.flatMap(key=>query.subjectIds!.flatMap(subject=>query.attributes!.map(attribute=>({key,subject,attribute})))):[];
+      if(policy) {
+        const slots=new Map<string,string>();
+        for(const name of [...targets.map(t=>String(t.attribute)),...requestedSlots.map(s=>s.attribute)]) {
+          const mapping=attributeOf(policy,name);
+          slots.set(mapping.key,slotOf(policy.actor,mapping.key));
+          for(const attribute of mapping.names)if(!requestedSlots.some(s=>s.attribute===attribute))
+            requestedSlots.push({key:scopes[0],subject:policy.actor,attribute});
+        }
+        for(const [key,target] of slots){
+          const subject=policy.actor,scope=policy.scope;
+          const actor=policy.maintenanceReset?'maintenance:reset':subject;
+          const active=db.prepare('SELECT 1 FROM rr_barriers WHERE scope=? AND target=?').get(scopes[0],target);
+          if(!active)commitRevision(db,'facts',{scope,actor,subject,authority:policy.maintenanceReset?'curator':'self'},
+            {scope,subject,key,actor,action:'forget',reason:'requested',source:query.eventId??fingerprint(['erase',target]),
+              expected:head(db,scopes[0],target)},null,({version})=>{
+              db.prepare('UPDATE rr_pending SET resolved=? WHERE scope=? AND target=? AND resolved IS NULL').run(version,scopes[0],target);
+            });
+        }
+        for(const row of db.prepare("SELECT * FROM facts WHERE scope_key=? AND subject_id=? AND status!='forgotten'")
+            .all(scopes[0],policy.actor))
+          if(slots.has(attributeOf(policy,String(row.attribute)).key) && !targets.some(t=>t.id===row.id))targets.push(row);
+        if(!targets.length && slots.size &&
+          requestedSlots.every(s=>db.prepare('SELECT 1 FROM fact_tombstones WHERE scope_key=? AND subject_id=? AND attribute=?').get(s.key,s.subject,s.attribute)))
+          return {ids:[] as string[],documentIds:[] as string[],sourceMessageIds:[] as string[],count:0,
+            revision:Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value)};
+      }
       const sourceMessageIds = new Set<string>();
       const ids: string[] = [], revision = targets.length||requestedSlots.length ? bump(db) : Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value);
       for (const target of targets) {
         // A fact's revisions are one forgettable item. Unrelated attributes and
         // the same person's privately shared information stay untouched.
         const versions = db.prepare(`SELECT f.id FROM facts f WHERE scope_key=? AND subject_id=? AND attribute=? AND status!='forgotten'
-          ${query.eventId?'AND NOT EXISTS(SELECT 1 FROM fact_sources fresh WHERE fresh.fact_id=f.id AND fresh.at>?)':''}`)
-          .all(target.scope_key, target.subject_id, target.attribute,...(query.eventId?[forgottenAt]:[]));
+          ${query.eventId&&!policy?'AND NOT EXISTS(SELECT 1 FROM fact_sources fresh WHERE fresh.fact_id=f.id AND fresh.at>?)':''}`)
+          .all(target.scope_key, target.subject_id, target.attribute,...(query.eventId&&!policy?[forgottenAt]:[]));
         for (const version of versions) {
           const id = String(version.id); ids.push(id);
           for (const source of db.prepare('SELECT message_id FROM fact_sources WHERE fact_id=?').all(id)) sourceMessageIds.add(String(source.message_id));
           db.prepare("UPDATE facts SET status='forgotten',value='',subject_name=NULL,topics_json='[]',revision=? WHERE id=?").run(revision, id);
           db.prepare("UPDATE fact_sources SET quote='' WHERE fact_id=?").run(id);
           db.prepare('DELETE FROM fact_terms WHERE fact_id=?').run(id);
+          if(policy)db.prepare('DELETE FROM fact_legacy WHERE fact_id=?').run(id);
         }
         db.prepare(`INSERT INTO fact_tombstones VALUES(?,?,?,?,?,?) ON CONFLICT(scope_key,subject_id,attribute)
           DO UPDATE SET forgotten_at=MAX(forgotten_at,excluded.forgotten_at),revision=excluded.revision,
@@ -379,8 +492,16 @@ export function createMemoryFactStore(directory: string) {
       return { ids, sourceMessageIds: [...sourceMessageIds], documentIds: ids.map(id => `fact:${id}`), count: ids.length, revision };
     }));
   }
-  function documents(query: FactQuery): MemoryDocument[] {
-    return read(db => select(db, query, false, true), [] as StoredMemoryFact[]).map(fact => ({ id: `fact:${fact.id}`, kind: 'fact',
+  // Build an exclusion list without scanning chat text. It is scoped and
+  // recomputed on each read, so a stale vector cannot undo a correction.
+  function retiredSources(scope: MemoryScope, historical = false) {
+    return read(db => db.prepare(`SELECT DISTINCT s.message_id FROM facts f
+      JOIN fact_sources s ON s.fact_id=f.id WHERE f.scope_key=? AND
+      (f.status='retracted' OR (?=0 AND (f.status='superseded' OR f.valid_to<=?)))`)
+      .all(scopeKey(scope), Number(historical), new Date().toISOString()).map(r => String(r.message_id)), [] as string[]);
+  }
+  function documents(query: FactQuery, accept?: (f: StoredMemoryFact) => boolean): MemoryDocument[] {
+    return read(db => select(db, query, false, true), [] as StoredMemoryFact[]).filter(f => !accept || accept(f)).map(fact => ({ id: `fact:${fact.id}`, kind: 'fact',
       text: `${fact.subjectName ?? fact.subjectId} ${fact.attribute}：${fact.value}`,
       at: Date.parse(fact.recordedAt), sourceIds: fact.sources.map(source => source.messageId),
       provenance: fact.assertion, ...(fact.validTo ? { expiresAt: fact.validTo } : {}),
@@ -388,21 +509,38 @@ export function createMemoryFactStore(directory: string) {
       lastReinforcedAt: Date.parse(fact.source.at), protected: fact.stable || (fact.assertion === 'plan' && fact.status === 'active'),
     }));
   }
-  function knownSubjects(query: FactQuery) {
-    return read(db => {
+  function subjects(db: DatabaseSync,query: FactQuery) {
       const { clauses, params } = selection(query);
+      if(policy){
+        const visible=select(db,query).filter(x=>!query.query || (x.subjectName && query.query.includes(x.subjectName)));
+        return [...new Map(visible.map(x=>[x.subjectId,{subjectId:x.subjectId,subjectName:x.subjectName,topics:x.topics}])).values()];
+      }
       if(query.query) {clauses.push('f.subject_name IS NOT NULL AND instr(?,f.subject_name)>0');params.push(query.query);}
       const rows = db.prepare(`SELECT f.subject_id,MAX(f.subject_name) AS subject_name,
         json_group_array(json(f.topics_json)) AS topics FROM facts f WHERE ${clauses.join(' AND ')}
         GROUP BY f.subject_id ORDER BY f.subject_id LIMIT ?`).all(...params, Math.min(1000, query.limit ?? 100));
       return rows.map(row => ({ subjectId: String(row.subject_id), ...(row.subject_name ? { subjectName: String(row.subject_name) } : {}),
         topics: [...new Set((JSON.parse(String(row.topics)) as string[][]).flat())] }));
-    }, []);
+  }
+  function knownSubjects(query: FactQuery) {
+    return read(db=>subjects(db,query),[]);
+  }
+  // One read-only handle and SQLite snapshot for the related lookups. Keep
+  // independent limits and ordering. No cross-person or cross-turn cache.
+  function contextRows(scopes:MemoryScope[],query:string,people:string[],related:string[],limit:number) {
+    return read(db=>{
+      db.exec('BEGIN');
+      const known=subjects(db,{scopes,query,limit:16}).filter(row=>row.subjectName&&query.includes(row.subjectName)).map(row=>row.subjectId);
+      const subjectIds=[...new Set([...related,...people,...known])];
+      return [...related.flatMap(id=>select(db,{scopes,subjectIds:[id],limit:2},true)),
+        ...select(db,{scopes,subjectIds,limit:4},true),
+        ...select(db,{scopes,subjectIds,query,limit}),...select(db,{scopes,query,limit:4})];
+    },[]);
   }
   function revision(scope?: MemoryScope) {
     return read(db => scope ? Number(db.prepare(`SELECT MAX(revision) AS revision FROM (
       SELECT revision FROM facts WHERE scope_key=? UNION ALL SELECT revision FROM fact_tombstones WHERE scope_key=?)`).get(scopeKey(scope), scopeKey(scope))?.revision ?? 0)
       : Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value), 0);
   }
-  return { path, upsert, importLegacy, search, get, constraints, forget, documents, revision, knownSubjects, migrate: () => use(() => undefined) };
+  return { path, citedAt, retiredSources, reserveCorrection, upsert, revise, version, importLegacy, search, forView, get, constraints, forget, documents, revision, knownSubjects, contextRows, migrate: () => use(() => undefined), migrateRevisions:()=>use(db=>migrateRevisions(db,'facts')) };
 }

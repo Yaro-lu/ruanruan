@@ -1,3 +1,4 @@
+import {preflightMemory,requestAuthorization,settlePart,quoteSourceSeq} from './request-delivery.js';
 import { memberFamiliarity } from '../group-gateway/familiarity.js';
 import { gatewaySchema, externalRoute, gatewayIncoming, gatewayLease, gatewayAck, gatewayCommandValid, gatewayClientId, type ProcessorCommand } from '../group-gateway/store.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -8,10 +9,11 @@ import type { ConversationProfile } from '../conversation.js';
 import type { IncomingMessage } from '../wechat/channel.js';
 import { MessageItemType, MessageState, MessageType } from '../wechat/types.js';
 import { desktopContact, requireDesktopEnabled, type DesktopConfig, type DesktopContact } from './config.js';
-import { SendRejected } from '../wechat/receipt.js';
+import { SendRejected, SendSuperseded } from '../wechat/receipt.js';
 import { createRoomStore, type RoomMedia } from './room-context.js';
 import { databaseSourceId, outgoingTextMatches, validateDatabaseProof, type DatabaseMessageProof } from './database-proof.js';
-import {observeDesktopPerson} from './identity.js';
+import {observeGender} from '../contact-gender.js';
+import {desktopIdentityDirectory,observeDesktopPerson,conversationalName,isSearchNumber} from './identity.js';
 import {manualControlState} from './manual-control.js';
 
 type Kind = 'text' | 'image' | 'video';
@@ -21,6 +23,7 @@ export interface DesktopDelivery {
   id: string; accountId: string; peerId: string; uiLabel: string; clientId: string;
   kind: Kind; text?: string; filePath?: string; desktopPath?: string;
   mention?: { username: string; name: string };
+  nativeQuote?: DatabaseMessageProof['nativeQuote'];
   context: string; thread?: string; profile: ConversationProfile;
   status: DeliveryStatus; leaseId?: string; leaseUntil?: number;
   evidence?: { screenshotPath?: string; observedAt: number; database?: DatabaseMessageProof }; error?: string;
@@ -73,7 +76,7 @@ function currentMention(contact: DesktopContact, mention?: DesktopDelivery['ment
 
 export function createDesktopStore(config: DesktopConfig, now = Date.now) {
   const path = join(config.queueDirectory, 'channel.sqlite3');
-  function use<T>(fn: (db: DatabaseSync) => T): T {
+  function use<T>(fn: (db: DatabaseSync) => T,preflight?:(db:DatabaseSync)=>void): T {
     mkdirSync(config.queueDirectory, { recursive: true, mode: 0o700 });
     try { closeSync(openSync(path, 'wx', 0o600)); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
@@ -97,6 +100,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         CREATE TABLE IF NOT EXISTS send_hold(account TEXT PRIMARY KEY,payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS observations(account TEXT PRIMARY KEY,payload TEXT NOT NULL);`);
       gatewaySchema(db);
+      preflight?.(db);
       db.exec('BEGIN IMMEDIATE');
       db.exec('CREATE TABLE IF NOT EXISTS media_requests(source TEXT PRIMARY KEY,requested INTEGER NOT NULL,status TEXT NOT NULL);');
       try {
@@ -105,7 +109,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
           db.prepare(`UPDATE outgoing SET status=CASE WHEN status='claimed' THEN 'cancelled' ELSE 'uncertain' END,
             error='Desktop operation lease expired; inspect the UI before any resend' WHERE id=? AND status IN ('claimed','ready')`).run(lease.delivery);
           db.exec('DELETE FROM ui_lease');
-          const expired = db.prepare('SELECT account,status,payload FROM outgoing WHERE id=?').get(lease.delivery);
+          const expired = db.prepare('SELECT client,account,status,payload FROM outgoing WHERE id=?').get(lease.delivery);
+          if(expired?.client)settlePart(db,String(expired.client));
           if (expired?.account === config.accountId && expired.status === 'uncertain')
             writeSendHold(db, 'Desktop operation expired after authorization; checking the original receipt', String(lease.delivery));
         }
@@ -164,9 +169,18 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     if (paused) throw new SendRejected(`桌面通道已暂停：${paused.reason}`);
   }
   function incoming(input: VisibleIncoming) {
-    return use(db => { requireReceiving(db); return incomingWithDb(input, db); });
+    return incomingBatch([input])[0];
   }
-  function incomingWithDb(input: VisibleIncoming, db: DatabaseSync) {
+  function incomingBatch(messages:VisibleIncoming[]){
+    const accepted:(()=>void)[]=[];
+    const result=use(db=>{
+      requireReceiving(db);
+      return messages.map(input=>incomingWithDb(input,db,accepted));
+    });
+    for(const record of accepted)record();
+    return result;
+  }
+  function incomingWithDb(input: VisibleIncoming, db: DatabaseSync, accepted?:(()=>void)[]) {
     requireDesktopEnabled(config); desktopContact(config, input.peerId, input.uiLabel);
     if (typeof input.sourceMessageId !== 'string' || !input.sourceMessageId.trim() || input.sourceMessageId.length > 240
       || typeof input.text !== 'string' || (!input.text.trim() && !input.attachment && !input.unavailableMedia && !input.media)) throw new Error('Expected a new visible message with a stable occurrence ID');
@@ -202,12 +216,29 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       const message: IncomingMessage = { from_user_id: input.peerId, to_user_id: config.accountId, desktopSourceId:input.sourceMessageId,
         create_time_ms: input.database?.createdAt ?? now(), message_type: MessageType.USER, message_state: MessageState.FINISH, item_list: items };
       const contact=desktopContact(config,input.peerId);
-      const external = gatewayIncoming(db,config,contact,input,fingerprint,now());
-      if(external)return external;
       if (input.unavailableMedia) message.unavailableMedia = input.unavailableMedia;
-      if (input.replyTo) message.replyTo=input.replyTo;
+      if (input.replyTo) {
+        const ref=input.replyTo;
+        message.replyTo=isSearchNumber(ref.actorName)
+          ? {...ref,actorName:ref.actorId?conversationalName(contact,ref.actorId,ref.actorName):undefined} : ref;
+      }
+      const external=gatewayIncoming(db,config,contact,message.replyTo?{...input,replyTo:message.replyTo}:input,fingerprint,now());
+      if(external)return external;
       if(input.database?.atUsernames)message.mentions=[...input.database.atUsernames];
       if (input.media) message.desktopMedia=input.media;
+      if (input.database?.messageType===43 && input.unavailableMedia==='video') {
+        // Only the first arrival sets the deadline. Refreshes merge into that row.
+        message.desktopVideoWaitUntil=now()+22_000;
+        const cover=input.media;
+        if (cover?.quality==='thumbnail' && cover.localPath) {
+          const expected=join(config.exchangeDirectory,'incoming',digest(input.sourceMessageId)+'-cover.jpg');
+          if (cover.kind!=='video' || cover.sourceId!==input.sourceMessageId || cover.localPath!==expected)
+            throw Error('Video cover differs from the source message');
+          const bytes=exchangeFile(expected);
+          if(bytes.length<=2*1024*1024 && bytes[0]===255 && bytes[1]===216)
+            message.localMedia={kind:'video',item:{type:MessageItemType.VIDEO},localPath:expected,coverOnly:true};
+        }
+      }
       if (input.database?.messageType===34) {
         message.desktopVoiceWaitUntil=now()+60_000;
         if (input.media?.transcript?.text?.trim()) {
@@ -218,15 +249,15 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       }
       if (input.database?.payment) message.desktopPayment=input.database.payment;
       const actorId=input.database?.senderUsername??contact.actorUsername??contact.username!;
-      const actorName=contact.members?.find(m=>m.username===actorId)?.name??input.actor?.name??contact.actorName??contact.uiLabel;
+      const actorName=conversationalName(contact,actorId,input.actor?.name);
       if(input.actor && input.actor.username!==actorId)throw Error('Actor differs from the database sender');
       if (contact.username) message.chatContext={kind:contact.kind??'private',conversationId:contact.username,
-        conversationName:contact.uiLabel,actorId,actorName,person:observeDesktopPerson(config,contact,actorId,actorName)};
+        conversationName:contact.kind==='private'&&isSearchNumber(contact.uiLabel)?actorName:contact.uiLabel,actorId,actorName,person:observeDesktopPerson(config,contact,actorId,actorName)};
       if(contact.kind==='group') {
         const id=input.sourceMessageId;
         createRoomStore(config.queueDirectory).record({id,roomId:contact.username!,roomName:contact.uiLabel,
           actorId,actorName,self:actorId===config.database?.selfUsername,at:message.create_time_ms!,text:input.text,
-          kind:input.media?.kind??input.unavailableMedia??input.attachment?.kind??'text',media:input.media,replyTo:input.replyTo,
+          kind:input.media?.kind??input.unavailableMedia??input.attachment?.kind??'text',media:input.media,replyTo:message.replyTo,
           mentions:input.database?.atUsernames,baseline:input.contextOnly});
         message.roomEventId=id;message.contextOnly=input.contextOnly||actorId===config.database?.selfUsername;
         message.addressed=input.database?.atUsernames?.length
@@ -246,12 +277,14 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       }
       if(old) {
         const previous:IncomingMessage=JSON.parse(String(old.payload));
+        if (previous.localMedia?.kind==='video' && !previous.localMedia.coverOnly && input.unavailableMedia==='video')
+          return {seq:Number(old.seq),duplicate:true};
         const updated={...previous,desktopSourceId:input.sourceMessageId,
           ...(contact.kind==='group'?{addressed:message.addressed}:{}),
           ...(message.replyTo?{replyTo:message.replyTo}:{}),...(message.desktopMedia?{desktopMedia:message.desktopMedia}:{}),
           ...(message.localMedia?{localMedia:message.localMedia}:{}),
           ...(message.desktopPayment?{desktopPayment:message.desktopPayment,item_list:items}:{}),
-          ...(message.localMedia || message.desktopMedia?.status==='available'?{unavailableMedia:undefined}:{})};
+          ...((message.localMedia && !message.localMedia.coverOnly) || message.desktopMedia?.status==='available'?{unavailableMedia:undefined}:{})};
         db.prepare('UPDATE incoming SET payload=?,evidence=?,fingerprint=? WHERE seq=?')
           .run(JSON.stringify(updated),JSON.stringify(evidence),fingerprint,old.seq);
         return {seq:Number(old.seq),duplicate:true};
@@ -261,6 +294,17 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       message.message_id = seq; message.context_token = `desktop:${seq}`;
       if(message.contextOnly)db.prepare("UPDATE incoming SET status='processed' WHERE seq=?").run(seq);
       db.prepare('UPDATE incoming SET payload=? WHERE seq=?').run(JSON.stringify(message), seq);
+      // Only fresh, verified desktop events. External processors and replayed
+      // receipts have already returned, and quoted/card bodies are not speech.
+      const who=message.chatContext?.person;
+      if(input.database && who && !message.contextOnly && actorId!==config.database?.selfUsername){
+        const group=contact.kind==='group';
+        const profile=group ? contact.members?.find(m=>m.username===actorId)?.profile : contact.profile;
+        const text=input.database.messageType===1 && !input.replyTo && !input.database.nativeQuote ? input.text : undefined;
+        const at=input.database.createdAt;
+        if(profile?.gender || text)accepted?.push(()=>observeGender(desktopIdentityDirectory(config),who.id,group?contact.username!:'private',
+          {profile:profile?.gender,source:profile?.genderSource,text,at,sequence:seq}));
+      }
       return { seq, duplicate: false };
   }
   function takeIncoming(): { seq: number; message: IncomingMessage } | undefined {
@@ -277,6 +321,8 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         if(message.chatContext?.kind==='group' && externalRoute(db,config.accountId,message.chatContext.conversationId)?.processor && externalRoute(db,config.accountId,message.chatContext.conversationId)?.processor!=='ruanruan')continue;
         const actor=JSON.stringify([message.from_user_id,message.chatContext?.actorId??message.from_user_id]);
         if (waitingActors.has(actor)) continue;
+        if (message.desktopVideoWaitUntil && now()<message.desktopVideoWaitUntil && message.unavailableMedia==='video'
+          && message.desktopMedia?.status!=='unavailable') { waitingActors.add(actor); continue; }
         if (message.desktopVoiceWaitUntil && now()<message.desktopVoiceWaitUntil && !message.localMedia
           && message.desktopMedia?.status!=='unavailable') { waitingActors.add(actor); continue; }
         db.prepare("UPDATE incoming SET status='processing' WHERE seq=?").run(row.seq);
@@ -326,6 +372,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       ? input.mention === null ? undefined : input.mention ?? (contact.actorUsername
         ? { username: contact.actorUsername, name: contact.actorName ?? '' } : undefined)
       : undefined;
+    let proof:string|undefined;
     return use(db => {
       const owner=externalRoute(db,config.accountId,contact.username??'');
       if(owner&&owner.processor!=='ruanruan'&&!input.processorCommand)throw Error('ROOM_ASSIGNED_TO_EXTERNAL_PROCESSOR');
@@ -339,6 +386,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         }
         if (previous.mention?.username !== requestedMention?.username)
           throw new Error('Delivery client ID was reused for a different group recipient');
+        if(previous.nativeQuote||input.clientId.startsWith('wcc-rr-'))return previous;
         if (previous.status === 'rejected' || (previous.status === 'cancelled' && previous.cancelCause !== 'superseded')) {
           requireRunning(db);
           const payload = { ...JSON.parse(String(old.payload)), mention: currentMention(contact, previous.mention),
@@ -359,6 +407,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         if(mention)delivery.mention=mention;
         if(mentionOnly&&!mention)throw Error('Standalone notification needs a group member');
       }
+      if(requestAuthorization(db,config,delivery,fingerprint,proof)===false)throw new SendSuperseded('Request changed before enqueue');
       if (file) {
         const folder = join(config.exchangeDirectory, 'outgoing'); mkdirSync(folder, { recursive: true, mode: 0o700 });
         const name = delivery.id + extname(input.file!); delivery.filePath = join(folder, name);
@@ -367,7 +416,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       db.prepare("INSERT INTO outgoing(id,account,client,fingerprint,payload,status) VALUES(?,?,?,?,?,'queued')")
         .run(delivery.id, config.accountId, input.clientId, fingerprint, JSON.stringify(delivery));
       return delivery;
-    });
+    },db=>{proof=preflightMemory(db,input.clientId);});
   }
   function getDelivery(id: string) {
     return snapshot(db => {
@@ -392,6 +441,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         catch (error) {
           if (!(error instanceof SendRejected)) throw error;
           db.prepare("UPDATE outgoing SET status='rejected',error=? WHERE id=?").run(error.message, delivery.id);
+          settlePart(db,delivery.clientId);
           continue;
         }
         const payload = { ...JSON.parse(String(row.payload)), mention: delivery.mention };
@@ -405,24 +455,35 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     });
   }
   function authorizeDelivery(id: string, beforeSend?: (readQueue: () => ReturnType<typeof readStatus>) => void) {
+    let proof:string|undefined;
     return use(db => {
       requireRunning(db);
       const row = db.prepare("SELECT * FROM outgoing WHERE account=? AND id=? AND status='claimed'").get(config.accountId, id);
       if (!row) return;
       const delivery = decode(row);
-      const latest = db.prepare('SELECT MAX(seq) AS seq FROM incoming WHERE account=? AND peer=?').get(config.accountId, delivery.peerId);
-      const group=desktopContact(config,delivery.peerId).kind==='group';
-      const lastDirected=group?db.prepare(`SELECT MAX(seq) AS seq FROM incoming WHERE account=? AND peer=?
-        AND ((? IS NOT NULL AND json_extract(payload,'$.chatContext.actorId')=?)
-          OR (? IS NULL AND json_extract(payload,'$.addressed')=1))
-        AND COALESCE(json_extract(payload,'$.contextOnly'),0)=0`)
-        .get(config.accountId,delivery.peerId,delivery.mention?.username??null,delivery.mention?.username??null,delivery.mention?.username??null):undefined;
-      const stale=delivery.profile==='companion'&&(group?Number(lastDirected?.seq??0)>Number(delivery.context.split(':')[1]??0):delivery.context!==`desktop:${latest?.seq}`);
+      const approved=requestAuthorization(db,config,delivery,String(row.fingerprint),proof);
+      let stale=approved===false;
+      if(approved===undefined){
+        const latest = db.prepare('SELECT MAX(seq) AS seq FROM incoming WHERE account=? AND peer=?').get(config.accountId, delivery.peerId);
+        const group=desktopContact(config,delivery.peerId).kind==='group';
+        const lastDirected=group?db.prepare(`SELECT MAX(seq) AS seq FROM incoming WHERE account=? AND peer=?
+          AND ((? IS NOT NULL AND json_extract(payload,'$.chatContext.actorId')=?)
+            OR (? IS NULL AND json_extract(payload,'$.addressed')=1))
+          AND COALESCE(json_extract(payload,'$.contextOnly'),0)=0`)
+          .get(config.accountId,delivery.peerId,delivery.mention?.username??null,delivery.mention?.username??null,delivery.mention?.username??null):undefined;
+        stale=delivery.profile==='companion'&&(group?Number(lastDirected?.seq??0)>Number(delivery.context.split(':')[1]??0):delivery.context!==`desktop:${latest?.seq}`);
+      }
       // Authorization already owns the queue write transaction.
       if (!stale) beforeSend?.(() => readStatus(db));
       db.prepare('UPDATE outgoing SET status=?,error=?,payload=? WHERE id=?').run(stale ? 'cancelled' : 'ready', stale ? 'A newer incoming message superseded this companion reply' : null,
         JSON.stringify({ ...JSON.parse(String(row.payload)), ...(stale ? { cancelCause: 'superseded' } : {}) }), id);
-      if (stale) db.prepare('DELETE FROM ui_lease WHERE delivery=?').run(id);
+      if (stale) {
+        db.prepare('DELETE FROM ui_lease WHERE delivery=?').run(id);
+        settlePart(db,delivery.clientId);
+      }
+    },db=>{
+      const row=db.prepare("SELECT client FROM outgoing WHERE account=? AND id=? AND status='claimed'").get(config.accountId,id);
+      if(row)proof=preflightMemory(db,String(row.client));
     });
   }
   function cancelUnsent(id: string, reason: string) {
@@ -437,6 +498,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         // Freeze further automatic UI work while the original result is checked.
         writeSendHold(db, reason, id);
       }
+      settlePart(db,String(row.client));
       return decode(db.prepare('SELECT * FROM outgoing WHERE id=?').get(id));
     });
   }
@@ -477,14 +539,22 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         if (config.database) {
           if (!input.database) throw new Error('Database mode requires a verified new outgoing message');
           validateDatabaseProof(config, input.database, 'out',delivery.peerId);
-          if(delivery.kind==='text'&&desktopContact(config,delivery.peerId).kind==='group'
+          const quote=delivery.nativeQuote;
+          if(quote){
+            const actual=input.database.nativeQuote;
+            if(delivery.kind!=='text'||!delivery.mention||delivery.mention.username!==quote.actorId||
+               !actual||actual.serverId!==quote.serverId||actual.actorId!==quote.actorId||actual.roomId!==quote.roomId||
+               input.database.conversationUsername!==quote.roomId||input.database.messageType!==49||
+               input.database.serverId===quote.serverId||!Array.isArray(input.database.atUsernames)||input.database.atUsernames.length||
+               !outgoingTextMatches(input.database.displayText??'',delivery.text!))throw Error('Unverified native quote receipt');
+          }else if(delivery.kind==='text'&&desktopContact(config,delivery.peerId).kind==='group'
             && (delivery.mention ? input.database.atUsernames?.length!==1||input.database.atUsernames[0]!==delivery.mention.username : !!input.database.atUsernames?.length))throw Error('Database proof does not match the requested group recipient');
           if (input.database.createdAt < Math.floor((delivery.queuedAt ?? now())/1000)*1000
             || db.prepare("SELECT 1 FROM outgoing WHERE account=? AND id<>? AND json_extract(evidence,'$.database.serverId')=?")
               .get(config.accountId,delivery.id,input.database.serverId)) throw new Error('Outgoing database record is old or already acknowledged');
           const member=delivery.mention&&desktopContact(config,delivery.peerId).members?.find(m=>m.username===delivery.mention!.username);
           const mentionNames=member?.mentionNames?.length?member.mentionNames:delivery.mention?.name;
-          if (delivery.kind === 'text' ? ![1,2].includes(input.database.messageType) || !outgoingTextMatches(input.database.text, delivery.text!, mentionNames)
+          if (delivery.kind === 'text' ? !quote && (![1,2].includes(input.database.messageType) || !outgoingTextMatches(input.database.text, delivery.text!, mentionNames))
             : input.database.fileMd5 !== digestMd5(readFileSync(delivery.filePath!))) {
             throw new Error('Outgoing database content does not match the queued reply');
           }
@@ -506,6 +576,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         .run(input.status, evidence ? JSON.stringify(evidence) : null, input.error?.slice(0,300) ?? null,
           deferredMedia ? JSON.stringify({ ...JSON.parse(String(row.payload)), mediaReceiptDeferredAt: now() }) : row.payload, input.id);
       db.prepare('DELETE FROM ui_lease WHERE delivery=?').run(input.id);
+      settlePart(db,delivery.clientId);
       if (input.status === 'uncertain' && !deferredMedia) writeSendHold(db, input.error!, input.id);
       const hold = sendHold(db);
       if (recovery && hold?.deliveryId === input.id) {
@@ -521,6 +592,52 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
         WHERE ui_lease.id=? AND outgoing.account=? AND outgoing.status='ready'`).get(leaseId, config.accountId);
       if (!row) throw new Error('No authorized desktop delivery for this lease');
       return decode(row);
+    });
+  }
+  // Called only after an unsent mention picker failure. The UI does not supply
+  // the room, quoted text or member. All three come from the authorized turn.
+  function beginNativeQuote(leaseId:string) {
+    let proof:string|undefined;
+    return use(db=>{
+      requireRunning(db);
+      const row=db.prepare(`SELECT o.* FROM outgoing o JOIN ui_lease l ON l.delivery=o.id AND l.id=o.lease_id
+        WHERE o.account=? AND o.lease_id=? AND o.lease_until>? AND o.status='ready'`).get(config.accountId,leaseId,now());
+      if(!row)throw Error('Inactive quote lease');
+      const d=decode(row), actor=d.mention?.username;
+      const peers=process.env.WCB_NATIVE_QUOTE_PEERS??'';
+      if(!actor || d.nativeQuote || !config.database || d.kind!=='text' || !d.text?.trim() ||
+         d.profile!=='companion' || d.clientId.endsWith('-mention') ||
+         (peers!=='*'&&!peers.split(',').includes(d.peerId)))throw Error('Ineligible quote delivery');
+      const room=desktopContact(config,d.peerId,d.uiLabel);
+      if(room.kind!=='group'||!room.username||actor===config.database.selfUsername||
+         currentMention(room,d.mention)?.username!==actor)throw Error('Quote participant changed');
+      const ok=requestAuthorization(db,config,d,String(row.fingerprint),proof);
+      if(ok===false)throw Error('Stale quote approval');
+      const seq=quoteSourceSeq(db,d,ok===true);
+      const recent=db.prepare(`SELECT seq,source,evidence,payload FROM incoming
+        WHERE account=? AND peer=? ORDER BY seq DESC LIMIT 24`).all(config.accountId,d.peerId);
+      const original=recent.find(r=>r.seq===seq);
+      if(!original||JSON.parse(String(original.payload)).contextOnly)throw Error('Missing recent quote source');
+      const source=validateDatabaseProof(config,JSON.parse(String(original.evidence)).database,'in',d.peerId);
+      if(source.senderUsername!==actor||source.conversationUsername!==room.username||
+         ![1,2].includes(source.messageType)||source.createdAt<now()-180000||
+         source.createdAt>now()+5000||databaseSourceId(source)!==original.source)
+        throw Error('Invalid quote source');
+      const key=(s:string)=>s.normalize('NFKC').replace(/[\s\p{Cf}]/gu,'').toLowerCase();
+      const body=key(source.text);
+      if(body.length<4||body.length>48||/[\r\n]/.test(source.text))throw Error('Quote source too short or long');
+      for(const r of recent){
+        if(r.seq===seq)continue;
+        const other=JSON.parse(String(r.evidence)).database;
+        if(!other || (Number(r.seq)>seq && other.senderUsername===actor) ||
+           key(other.displayText??other.text).includes(body))throw Error('Ambiguous or superseded quote source');
+      }
+      const target={serverId:source.serverId,actorId:actor,roomId:room.username};
+      db.prepare('UPDATE outgoing SET payload=? WHERE id=?').run(JSON.stringify({...JSON.parse(String(row.payload)),nativeQuote:target}),d.id);
+      return {...target,text:source.text,shard:source.shard,localId:source.localId};
+    },db=>{
+      const row=db.prepare("SELECT client FROM outgoing WHERE account=? AND lease_id=? AND status='ready'").get(config.accountId,leaseId);
+      if(row)proof=preflightMemory(db,String(row.client));
     });
   }
   function extendDelivery(leaseId:string) {
@@ -590,9 +707,11 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       const evidence = screenshotPath ? saveEvidence(screenshotPath) : { observedAt: now(), screenshotUnavailable: true };
       const alert = { reason: reason.slice(0,500), kind, ...evidence };
       db.prepare('INSERT OR REPLACE INTO channel_pause VALUES(?,?)').run(config.accountId,JSON.stringify(alert));
+      const pending=db.prepare("SELECT client FROM outgoing WHERE account=? AND status IN ('queued','claimed','ready') AND client LIKE 'wcc-rr-%'").all(config.accountId);
       db.prepare(`UPDATE outgoing SET status=CASE WHEN status='ready' THEN 'uncertain' ELSE 'cancelled' END,error=?
         WHERE account=? AND status IN ('queued','claimed','ready')`).run('Desktop paused: '+alert.reason,config.accountId);
       db.prepare('DELETE FROM ui_lease WHERE delivery IN (SELECT id FROM outgoing WHERE account=?)').run(config.accountId);
+      for(const row of pending)settlePart(db,String(row.client));
       return alert;
     });
   }
@@ -644,7 +763,6 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       uiBusy: !!db.prepare('SELECT 1 FROM ui_lease').get() };
   }
   const status = () => snapshot(readStatus);
-  const incomingBatch=(messages:VisibleIncoming[])=>use(db=>{requireReceiving(db);return messages.map(input=>incomingWithDb(input,db));});
   function deliveryByClient(clientId:string) { return use(db=>{
     const row=db.prepare('SELECT * FROM outgoing WHERE account=? AND client=?').get(config.accountId,clientId);
     return row?decode(row):undefined;
@@ -673,7 +791,7 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
       if (!route || route.processor !== processor) throw Error('ROOM_NOT_ASSIGNED');
       const contact = config.contacts.find(c => c.username === args.roomId)!;
       if (method === 'rooms.get') return { roomId: args.roomId, displayName: contact.uiLabel, routeRevision: route.revision, selfMemberId:config.database?.selfUsername };
-      if (method === 'rooms.members') return { observedAt: contact.rosterObservedAt, complete:contact.rosterComplete===true, members: contact.members?.map(m => ({ id: m.username, displayName: m.name, role: 'unknown' })) };
+      if (method === 'rooms.members') return { observedAt: contact.rosterObservedAt, complete:contact.rosterComplete===true, members: contact.members?.map(m => ({ id: m.username, displayName: conversationalName(contact,m.username), role: 'unknown' })) };
       if(method==='members.familiarity'){
         if(!contact.members?.some(m=>m.username===args.memberId)||!Number.isSafeInteger(args.before)||args.before<=0||args.before>now())throw Error('INVALID_ARGUMENT');
         return memberFamiliarity(config,args.memberId,args.before);
@@ -723,5 +841,5 @@ export function createDesktopStore(config: DesktopConfig, now = Date.now) {
     return { commandId: d.id, status: d.status };
   }
   return { processorCall,processorRoute,processorRooms,processorSend, path, deliveryByClient, incomingBatch, incoming, takeIncoming, finishIncoming, storedIncoming, mediaInfo, requestMedia, mediaRequests, finishMediaRequest, enqueue, getDelivery, claimDelivery, authorizeDelivery, cancelUnsent,
-    assertUiAccess, activeDelivery, extendDelivery, receipt, reconcileReceipt, pendingReconciliation, holdSending, observation, observe, pause, resume, status };
+    assertUiAccess, activeDelivery, beginNativeQuote, extendDelivery, receipt, reconcileReceipt, pendingReconciliation, holdSending, observation, observe, pause, resume, status };
 }

@@ -17,7 +17,7 @@ node scripts/persona-version.mjs V2
 
 切换会先检查生成、审稿文件都存在且非空，再原子替换 `prompt-bundle` 链接。根目录的 GENERATE.md、REVIEW.md 指向当前版本。版本读取器一次解析整套文件，正在进行的一轮继续使用已捕获的配套提示词，下一轮加载新版本；旧线程也会收到更新。
 
-运行实例的 `<APP_DIRECTORY>/prompt-bundle` 应链接到本目录的 `prompt-bundle`，使切换作用于该实例。原有两个独立可编辑文件的部署方式仍受支持；使用复制文件的实例需同步部署所选版本的两个文件。
+运行实例的 `<APP_DIRECTORY>/prompt-bundle` 应链接到本目录的 `prompt-bundle`，使切换作用于该实例。原有两个独立可编辑文件的部署方式仍受支持；使用复制文件的 V2 实例需同步部署 [PROFILE.md](versions/V2/PROFILE.md)、GENERATE.md、REVIEW.md 和 VERSION.json。
 
 V2由M1决定本轮理解、感受、关系态度与表达。M2只核对明确事实矛盾、记录来源与实际动作；缺记录、普通记岔和关系称呼不退稿，确有事实矛盾时局部修稿。数据库为生成提供回忆线索，不作为每句话的发言门槛。即刻情绪在生成中形成，持久数值仍由宿主结算，版本切换保留已有记忆、关系和账本。
 

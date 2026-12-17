@@ -2,6 +2,14 @@
 
 [简体中文](../CHANGELOG.md) | **English**
 
+## V1.3.0 — 2026-12-17
+
+- Route text drafts separately from images, tool requests and merged messages. Validate structured replies and report token usage.
+- Share a V2 profile across tasks, record contact details and track memory revisions with their sources and dates.
+- Track questions in groups, quote original messages, assign contact numbers, retrieve video files and schedule optional attachment cleanup.
+
+See [V1.3.0 changes and upgrade steps in Chinese](UPDATES.md#v130--2026-12-17).
+
 ## V1.2.3 — 2026-12-13
 
 - Fix native mentions for punctuation-only names and detect Moments windows in Chinese and English. Add opt-in desktop alerts.

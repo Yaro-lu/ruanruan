@@ -1,3 +1,6 @@
+import {clearGender} from './contact-gender.js';
+import { revisionSettings,requireRevisionWriter,type RevisionSettings } from './memory-changes.js';
+import { assertRevisions,scopeOf } from './memory-revisions.js';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -33,7 +36,30 @@ function resetFactScope(person: PersonContext, directory: string): MemoryScope |
   const identity = createIdentityStore(directory).get({ platform, channelAccountId: person.accountId, actorId: person.actorId });
   return identity ? { kind: 'private', id: JSON.stringify([platform, person.accountId, identity.id]) } : undefined;
 }
-function clearScopedFacts(directory: string, scopes: MemoryScope[], subjectIds?: string[], at = Date.now()) {
+// Only the offline maintenance entry points can request a full reset. Preserve
+// the same verified scope selection, including for legacy rows without an actor
+// profile. Never attribute a maintenance erasure to a chat participant.
+function resetProfile(account:string, directory:string, scopes:MemoryScope[]) {
+  const settings=revisionSettings(account,directory);
+  requireRevisionWriter(settings);
+  for(const domain of ['facts','events'] as const){
+    const file=join(directory,'memory-'+domain+'.sqlite3');
+    if(!settings&&!existsSync(file))continue;
+    const db=new DatabaseSync(file,{readOnly:true});
+    try{
+      if(settings)assertRevisions(db,domain);
+      else if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='rr_heads'").get() &&
+        scopes.some(scope=>db.prepare('SELECT 1 FROM rr_heads WHERE scope=? LIMIT 1').get(scopeOf(scope))))
+          throw Error('Protected reset needs a bound profile');
+    }finally{db.close();}
+  }
+  return settings;
+}
+function resetEvents(directory:string, scope:MemoryScope, profile?:RevisionSettings){
+  return createMemoryEventStore(directory,profile?
+    {...profile,scope,actor:'maintenance:reset',maintenanceReset:true}:undefined);
+}
+function clearScopedFacts(directory: string, scopes: MemoryScope[], subjectIds?: string[], at = Date.now(), profile?:RevisionSettings) {
   const removed = new Set<string>();
   if (!existsSync(join(directory, 'memory-facts.sqlite3'))) return removed;
   const store = createMemoryFactStore(directory);
@@ -41,8 +67,23 @@ function clearScopedFacts(directory: string, scopes: MemoryScope[], subjectIds?:
   for (;;) {
     const batch = store.search({ scopes, subjectIds, includeHistory: true, limit: 500 });
     if (!batch.length) break;
-    const forgotten = store.forget({ scopes, subjectIds, ids: batch.map(row => row.id), recordedAt: new Date(at).toISOString(), allowFutureEvidence: true });
-    for (const id of forgotten.documentIds) removed.add(id);
+    // The broad reader only enumerates IDs in the already authorized selection.
+    // Revision writes require one subject and one scope in each transaction.
+    const groups=new Map<string,typeof batch>();
+    for(const row of batch){
+      const key=profile?JSON.stringify([scopeOf(row.scope),row.subjectId]):'legacy';
+      const group=groups.get(key);
+      if(group)group.push(row);else groups.set(key,[row]);
+    }
+    for(const rows of groups.values()){
+      const {scope,subjectId:actor}=rows[0];
+      const writer=profile?createMemoryFactStore(directory,{...profile,scope,actor,maintenanceReset:true}):store;
+      const selection=profile?{scope,subjectIds:[actor]}:{scopes,subjectIds};
+      const forgotten=writer.forget({...selection,ids:rows.map(row=>row.id),
+        recordedAt:new Date(at).toISOString(),allowFutureEvidence:true});
+      if(!forgotten.count)throw Error('Memory reset made no progress');
+      for(const id of forgotten.documentIds)removed.add(id);
+    }
   }
   return removed;
 }
@@ -102,7 +143,6 @@ export function previewCompanionReset(account: ResetAccount, directory = DATA_DI
 export function resetCompanionData(account: ResetAccount, directory = DATA_DIR, stopJob?: (id: string) => void) {
   const plan = discover(account, directory);
   if (plan.jobs.some(job => job.running) && !stopJob) throw new Error('Stop active companion workers before clearing memory');
-  for (const job of plan.jobs) if (job.running) stopJob!(job.id);
   const protectedBefore = protectedFiles.map(p => join(directory, p)).filter(existsSync).map(p => [p, digest(p)] as const);
   const workContext = JSON.stringify(plan.session.workContext);
   const factScopes: MemoryScope[] = [{ kind: 'private', id: account.accountId }];
@@ -111,8 +151,14 @@ export function resetCompanionData(account: ResetAccount, directory = DATA_DIR, 
     audience: plan.session.chatContext?.kind === 'group' ? plan.session.chatContext.conversationId : 'private' };
   const personScope = resetFactScope(person, directory);
   if (personScope) factScopes.push(personScope);
-  const factsForgotten = clearScopedFacts(directory, factScopes).size;
-  const eventsForgotten = factScopes.reduce((count, scope) => count + createMemoryEventStore(directory).forgetScope(scope), 0);
+  const profile=resetProfile(account.accountId,directory,factScopes);
+  for (const job of plan.jobs) if (job.running) stopJob!(job.id);
+  if(personScope && (person.platform??'wechat')==='wechat'){
+    const id=createIdentityStore(directory).get({platform:'wechat',channelAccountId:person.accountId,actorId:person.actorId})?.id;
+    clearGender(directory,person.audience,personScope.kind==='group'?undefined:id);
+  }
+  const factsForgotten = clearScopedFacts(directory,factScopes,undefined,Date.now(),profile).size;
+  const eventsForgotten = factScopes.reduce((count, scope) => count + resetEvents(directory,scope,profile).forgetScope(scope), 0);
   let messagesRemoved = 0;
   let watermark = plan.session.conversationAfter ?? 0;
   for (const journal of plan.journals) {
@@ -232,9 +278,11 @@ export function resetPersonData(target: ResetPersonTarget, directory = DATA_DIR)
   const counts = { messagesExcluded: 0, notesRemoved: 0, socialEventsRemoved: 0, peerRowsRemoved: 0,
     relationshipsRemoved: 0, stancesRemoved: 0, continuityRemoved: 0, indexesReconciled: 0, factsForgotten: 0 };
   const factScope: MemoryScope = { kind: 'group', id: JSON.stringify([target.platform, target.channelAccountId, target.roomId]) };
-  const forgottenDocuments = clearScopedFacts(directory, [factScope], [target.personId], plan.before);
+  const profile=resetProfile(target.storageAccountId,directory,[factScope]);
+  const forgottenDocuments = clearScopedFacts(directory,[factScope],[target.personId],plan.before,profile);
+  if(target.platform==='wechat')clearGender(directory,target.roomId,target.personId);
   counts.factsForgotten = forgottenDocuments.size;
-  const events = createMemoryEventStore(directory);
+  const events = resetEvents(directory,factScope,profile);
   events.forgetScope(factScope, target.personId); events.forgetSources(factScope, [...ids]);
   const previous = readPersonMemoryResets(directory);
   const old = previous.find(row => row.personId === target.personId && row.roomId === target.roomId);

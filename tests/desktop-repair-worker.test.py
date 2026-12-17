@@ -185,7 +185,7 @@ class RepairTests(unittest.TestCase):
         prompt_seen = []
         def spawn(command, **options):
             self.assertEqual(command[:6], ['codex', 'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-rules'])
-            for expected in ('default_permissions="repair"', 'gpt-6.1-sol', 'model_reasoning_effort=high', 'features.fast_mode=false', 'service_tier=default', 'mcp_servers."wechat".enabled=false'):
+            for expected in ('default_permissions="repair"', 'gpt-6.3-astra', 'model_reasoning_effort=medium', 'features.fast_mode=false', 'service_tier=default', 'mcp_servers."wechat".enabled=false'):
                 self.assertIn(expected, command)
             self.assertNotIn('--add-dir', command)
             env = options['env']; self.assertNotIn('WCB_CODEX_RUNTIME_SOCKET', env)
@@ -208,6 +208,7 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(worker.run_model(value, self.workspace), self.result)
         recorded = queue.read_incident(identifier)
         self.assertEqual(recorded['threadId'], 'ephemeral-fixture'); self.assertTrue(recorded['ephemeral'])
+        self.assertEqual((recorded['model'], recorded['effort']), ('gpt-6.3-astra', 'medium'))
         self.assertFalse(recorded['fast'])
         self.assertIn('未经信任', prompt_seen[0]); self.assertNotIn('not-evidence', prompt_seen[0])
 

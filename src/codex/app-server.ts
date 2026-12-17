@@ -48,6 +48,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   let contextWindow: number | undefined;
   const usageEvents:any[]=[];
   const usageTotals=new Set<string>();
+  let finalCheck: ReturnType<typeof setTimeout> | undefined;
   let grace: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let steerTimer: ReturnType<typeof setInterval> | undefined;
@@ -78,6 +79,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     if (finished) return;
     if (steering) { completion = { error }; return; }
     finished = true;
+    clearTimeout(finalCheck);
     clearTimeout(timer); clearTimeout(idleTimer); clearTimeout(grace); clearInterval(steerTimer);
     options.signal?.removeEventListener('abort', abort);
     // After a steer, only the final answer belongs to the combined request.
@@ -137,7 +139,10 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     void interrupt();
     grace ??= setTimeout(() => finish('停止请求已发出但轮次尚未确认结束；请核查原线程，未自动重跑。'), 15000);
   }
-  connection.on('error', error => finish(`Codex 本地运行时连接失败：${error.message}；未自动重跑。`));
+  // readline forwards the underlying socket error to its own emitter.
+  const disconnected = (error: Error) => finish(`Codex 本地运行时连接失败：${error.message}；未自动重跑。`);
+  lines.on('error', disconnected);
+  connection.on('error', disconnected);
   connection.on('close', () => { if (!finished) finish('Codex 本地运行时连接中断；原任务未自动重跑。'); });
   lines.on('line', line => {
     let message: any;
@@ -176,6 +181,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
     }
     const p = message.params ?? {};
     if (!submitted || p.threadId !== threadId || (turnId && p.turnId && p.turnId !== turnId)) return;
+    if (turnId && p.turn?.id && p.turn.id!==turnId) return;
     if (p.item?.type === 'commandExecution' && typeof p.item.id === 'string') {
       if (message.method === 'item/started') runningCommands.add(p.item.id);
       if (message.method === 'item/completed') runningCommands.delete(p.item.id);
@@ -202,6 +208,20 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
       const normalized = { ...item, type, exit_code: item.exitCode,
         ...(item.changes ? { changes: item.changes.map((change: any) => ({ path: change.path, kind: change.kind?.type ?? change.kind })) } : {}) };
       if (message.method === 'item/completed' && type === 'agent_message' && item.phase !== 'commentary') answerMs = Date.now() - startedAt;
+      if (message.method==='item/completed' && type==='agent_message' && item.phase==='final_answer' &&
+          item.id && item.text && turnId && !ephemeral && options.profile==='companion' && operation==='turn') {
+        clearTimeout(finalCheck);
+        const expected={threadId,turnId,itemId:item.id,text:item.text};
+        finalCheck=setTimeout(async()=>{
+          if (finished || cancelled || steering || turnId!==expected.turnId) return;
+          try {
+            const result=await request('wechat/confirmFinal',expected,3000);
+            if (finished || cancelled || steering || turnId!==expected.turnId) return;
+            emit({type:'chat.final_check',confirmed:result?.confirmed===true});
+            if (result?.confirmed===true) finish();
+          } catch { /* Missing evidence: keep waiting for the normal event. */ }
+        },6000);
+      }
       emit({ type: message.method.replace('/', '.'), item: normalized });
     } else if (message.method === 'thread/tokenUsage/updated') {
       if(turnId&&p.turnId&&p.turnId!==turnId)return;

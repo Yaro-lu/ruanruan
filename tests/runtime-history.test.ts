@@ -33,6 +33,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if (value.method === 'thread/section/move') reply({});
   if (value.method === 'thread/read') reply({ thread: retired });
+  if (value.method === 'thread/turns/list' && p.limit===1 && p.itemsView==='full') reply({data:[{
+    id:'turn',status:p.threadId==='incomplete'?'inProgress':'completed',itemsView:'full',
+    items:[{type:'agentMessage',phase:'final_answer',id:'m',text:'checked'}]}]});
   if (value.method === 'thread/list') reply({ data: p.archived && archived ? [retired] : [], nextCursor: null });
   if (value.method === 'thread/archive') { archived = true; reply({}); }
   if (value.method === 'thread/start') reply({ thread: { id: p.ephemeral ? 'temporary' : 'persistent', ephemeral: p.ephemeral, status: { type: 'idle' } } });
@@ -90,6 +93,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       socket.write(JSON.stringify({ id, method, params }) + '\n');
     });
   }
+  // Leave data unread on a Unix socket so close resets the server's reader.
+  const dropped = createConnection(join(root, 'codex-runtime.sock'));
+  await once(dropped, 'connect');
+  dropped.write(JSON.stringify({ id: 1, method: 'initialize' }) + '\n');
+  await once(dropped, 'readable');
+  dropped.destroy();
   const first = client();
   await assert.rejects(first('thread/archive', { threadId: retired }), /Unsupported runtime request/);
   assert.equal((await first('thread/start')).thread.ephemeral, true);
@@ -132,6 +141,16 @@ createInterface({ input: process.stdin }).on('line', line => {
   const completed=client();
   await completed('initialize',{clientInfo:{name:'wechat_codex_bounded'}});
   await completed('turn/start',{threadId:'completed'});sockets.at(-1)!.end();
+  const fallback=client();
+  await fallback('initialize',{clientInfo:{name:'wechat_codex_bounded'}});
+  const probe={threadId:'fallback',turnId:'turn',itemId:'m',text:'checked'};
+  await fallback('turn/start',{threadId:'fallback'});
+  for (const mismatch of [{turnId:'other'},{threadId:'wrong'},{itemId:'x'},{text:'different'}])
+    assert.deepEqual(await fallback('wechat/confirmFinal',{...probe,...mismatch}),{confirmed:false});
+  assert.deepEqual(await third('wechat/confirmFinal',probe),{confirmed:false});
+  assert.deepEqual(await fallback('wechat/confirmFinal',probe),{confirmed:true});
+  await fallback('turn/start',{threadId:'incomplete'});
+  assert.deepEqual(await fallback('wechat/confirmFinal',{...probe,threadId:'incomplete'}),{confirmed:false});
   const work=client();
   await work('initialize',{clientInfo:{name:'wechat_codex'}});
   await work('turn/start',{threadId:'work'});sockets.at(-1)!.end();

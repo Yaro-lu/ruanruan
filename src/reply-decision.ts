@@ -1,3 +1,4 @@
+import {topicWindow,topicInstructions,routingInstructions,topicProperties,assessTopic,TopicValidationError,type TopicLink} from './topic.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fetch as apiFetch, ProxyAgent } from 'undici';
@@ -21,6 +22,7 @@ export interface ReplyDecisionReport extends TokenUsage {
   status: 'decided' | 'failed'; shouldReply?: boolean;
   reason?: typeof reasons[number]; error?: string; usageDetails?: UsageDetails;
   bypassed?: boolean;
+  link?:TopicLink;
 }
 export type ReplyDecisionRunner = (options: CodexRunOptions, recent: ConversationMessage[]) => Promise<ReplyDecisionReport>;
 
@@ -35,7 +37,11 @@ export function activeConversationDecision(options:CodexRunOptions,recent:Conver
   if(c.roomId&&(!actor||c.person?.actorId&&c.person.actorId!==actor))return;
   const ids=new Set(c.messageIds);
   const inputs=recent.filter(row=>ids.has(row.id)&&row.direction==='in'&&row.profile==='companion');
-  if(inputs.length!==ids.size||inputs.some(row=>row.seq<=(c.after??0)||row.at>now+1000||now-row.at>5*60000))return;
+  const turn=options.requestTurn;
+  const native=turn?.scope.topic&&turn.items.some(item=>item.direct)&&
+    turn.sources.every(seq=>ids.has('in:'+seq))&&turn.sources.length===ids.size;
+  if(c.roomId&&turn?.scope.topic&&!native)return;
+  if(inputs.length!==ids.size||inputs.some(row=>row.seq<=(c.after??0)||row.at>now+1000||(!native&&now-row.at>5*60000)))return;
   return {at:now,elapsedMs:0,provider:'local',model:'local-direct-interaction',status:'decided',
     shouldReply:true,reason:'direct',bypassed:true,inputTokens:0,outputTokens:0};
 }
@@ -77,10 +83,21 @@ export function replyDecisionInput(options: CodexRunOptions, recent: Conversatio
   };
 }
 
-function completedDecision(report: ReplyDecisionReport, text: string): ReplyDecisionReport {
-  const decision = JSON.parse(text);
+function completedDecision(report: ReplyDecisionReport, text: string, window?: ReturnType<typeof topicWindow>): ReplyDecisionReport {
+  const failed = (reason:string):ReplyDecisionReport => ({...report,elapsedMs:Date.now()-report.at,
+    error:'接话判断'+reason});
+  if (!text.trim()) return failed('结果为空');
+  let decision;
+  try { decision = JSON.parse(text); }
+  catch { return failed('结果不是合法 JSON'); }
+  if(window){
+    let checked;
+    try { checked=assessTopic(decision,window); }
+    catch (e) { return failed('话题'+(e instanceof TopicValidationError?e.message:'校验失败')); }
+    return {...report,status:'decided',...checked,elapsedMs:Date.now()-report.at};
+  }
   if (typeof decision?.should_reply !== 'boolean' || !reasons.includes(decision.reason)
-    || Object.keys(decision).some(key => !['should_reply', 'reason'].includes(key))) throw Error();
+    || Object.keys(decision).some(key => !['should_reply', 'reason'].includes(key))) return failed('字段校验失败');
   return {...report, status: 'decided', shouldReply: decision.should_reply, reason: decision.reason,
     elapsedMs: Date.now() - report.at};
 }
@@ -95,18 +112,34 @@ export async function runReplyDecision(options: CodexRunOptions, recent: Convers
   let failure = '接话判断 API 配置不可用';
   try {
     options.signal?.throwIfAborted();
+    failure = '接话判断来源校验失败';
+    const window=topicWindow(options,recent,at);
+    failure = '接话判断 API 配置不可用';
+    const instructions=window?(options.requestTurn?.scope.adaptive?routingInstructions:topicInstructions):REPLY_DECISION_INSTRUCTIONS;
+    const input=JSON.stringify(window?.input??replyDecisionInput(options,recent,at));
+    const properties=window?topicProperties(window):{
+      should_reply:{type:'boolean'},reason:{type:'string',enum:reasons},
+    };
+    const schema={type:'object', additionalProperties:false, required:Object.keys(properties), properties};
     if (target.provider === 'codex') {
-      failure = '接话判断 Codex 未完成或返回无效结果';
+      failure = '接话判断 Codex 运行时调用失败';
       const result = await codex({
         cwd: options.cwd, mode: 'plan', profile: 'consolidation', ephemeral: true,
         model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
-        baseInstructions: REPLY_DECISION_INSTRUCTIONS, prompt: JSON.stringify(replyDecisionInput(options, recent)),
+        baseInstructions: instructions, prompt: input, outputSchema: schema,
         threadConfig: { ...CHARACTER_CONFIG, web_search: 'disabled' }, signal: options.signal, timeoutMs: 15000,
       });
       Object.assign(report, tokenUsage(result), { usageDetails: result.usageDetails });
       options.signal?.throwIfAborted();
-      if (result.error || result.commands.length || result.fileChanges.length) throw Error();
-      return completedDecision(report, result.replyText.trim().replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, ''));
+      if (result.error) {
+        failure = /超时|未响应|timed? ?out/iu.test(result.error) ? '接话判断 Codex 超时' : '接话判断 Codex 未完成';
+        throw Error();
+      }
+      if (result.commands.length || result.fileChanges.length) {
+        failure = '接话判断出现不允许的工具操作';
+        throw Error();
+      }
+      return completedDecision(report, result.replyText.trim().replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, ''),window);
     }
     const provider = readLlmConfiguration(directory).providers[target.provider];
     if (!provider || !/^[a-z][a-z0-9_]{0,31}$/u.test(target.provider)) throw Error();
@@ -120,12 +153,10 @@ export async function runReplyDecision(options: CodexRunOptions, recent: Convers
       signal: options.signal ? AbortSignal.any([options.signal, deadline]) : deadline,
       headers: {Authorization: 'Bearer ' + credentials.apiKey, 'Content-Type': 'application/json'},
       body: JSON.stringify({model: target.model, reasoning: {effort: target.reasoningEffort},
-        service_tier: target.serviceTier, store: false, stream: false, max_output_tokens: 128,
-        instructions: REPLY_DECISION_INSTRUCTIONS,
-        input: [{role: 'user', content: JSON.stringify(replyDecisionInput(options, recent))}],
-        text: {format: {type: 'json_schema', name: 'reply_decision', strict: true,
-          schema: {type: 'object', additionalProperties: false, required: ['should_reply', 'reason'],
-            properties: {should_reply: {type: 'boolean'}, reason: {type: 'string', enum: reasons}}}}},
+        service_tier: target.serviceTier, store: false, stream: false, max_output_tokens: window?192:128,
+        instructions,
+        input: [{role: 'user', content: input}],
+        text: {format: {type: 'json_schema', name: 'reply_decision', strict: true, schema}},
       }),
     });
     if (!response.ok) {
@@ -141,7 +172,7 @@ export async function runReplyDecision(options: CodexRunOptions, recent: Convers
     const text = body.output.filter((item: any) => item.type === 'message')
       .flatMap((item: any) => item.content ?? []).filter((part: any) => part.type === 'output_text')
       .map((part: any) => part.text).join('');
-    return completedDecision(report, text);
+    return completedDecision(report, text,window);
   } catch {
     return {...report, elapsedMs: Date.now() - at,
       error: options.signal?.aborted ? '接话判断已取消' : failure};

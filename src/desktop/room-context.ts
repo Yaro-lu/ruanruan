@@ -74,8 +74,19 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
     });
   }
   const recent=(roomId:string,limit=32):RoomEvent[]=>use(db=>db.prepare('SELECT value FROM events WHERE room=? ORDER BY at DESC,rowid DESC LIMIT ?').all(roomId,limit).reverse().map(r=>JSON.parse(String(r.value))));
-  interface Attention { activeUntil:number; actors:string[]; nextCheck:number; replyActive?:boolean; resumePending?:boolean; pending?:string; lastActor?:string; lastConsidered?:string; ambientDue?:number }
-  function consider(event:RoomEvent,addressed:boolean,now=Date.now(),scheduled=false,batchAmbient=false):'direct'|'ambient'|undefined {
+  interface Attention { activeUntil:number; actors:string[]; nextCheck:number; replyActive?:boolean; resumePending?:boolean; pending?:string; lastActor?:string; lastConsidered?:string; ambientDue?:number;
+    lastAmbient?:number; adaptiveDue?:boolean }
+  // One pending room check, never one timer per sender. A new public message
+  // can advance the deadline but cannot keep a busy room waiting indefinitely.
+  function nextPublicCheck(state:Attention,event:RoomEvent,now:number,occupied:boolean) {
+    const active=state.activeUntil>now && (state.replyActive||state.actors.includes(event.actorId));
+    const recent=state.lastActor===event.actorId && state.activeUntil>0 && now<state.activeUntil+10*60_000;
+    const wait=active?ROOM_AMBIENT_BATCH_MS:recent?30_000:60_000;
+    const interval=active?30_000:recent?60_000:120_000;
+    const scale=occupied&&!active?1.5:1;
+    return Math.max(now+wait*scale,(state.lastAmbient??-Infinity)+interval*scale);
+  }
+  function consider(event:RoomEvent,addressed:boolean,now=Date.now(),scheduled=false,batchAmbient=false,adaptive?:{occupied:boolean}):'direct'|'ambient'|undefined {
     if(event.self||event.baseline||/^\s*\//u.test(event.text))return;
     if(!filterRoomMessagesForMemoryReset(event.roomId,[event],resetDirectory).length) {
       // A reset also applies to delayed imports; never replay old @ requests.
@@ -83,7 +94,7 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
         const row=db.prepare('SELECT value FROM attention WHERE room=?').get(event.roomId);
         if(!row)return;
         const state=JSON.parse(String(row.value)) as Attention;
-        if(state.pending===event.id) {delete state.pending;delete state.resumePending;delete state.ambientDue;state.nextCheck=now+ROOM_STANDBY_MS;}
+        if(state.pending===event.id) {delete state.pending;delete state.resumePending;delete state.ambientDue;delete state.adaptiveDue;state.nextCheck=now+ROOM_STANDBY_MS;}
         state.actors=state.actors.filter(actor=>actor!==event.actorId);
         if(state.lastActor===event.actorId)delete state.lastActor;
         if(!state.actors.length) {state.activeUntil=0;state.replyActive=false;}
@@ -94,7 +105,36 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
     return use(db=>{
       const row=db.prepare('SELECT value FROM attention WHERE room=?').get(event.roomId);
       const state:Attention=row?JSON.parse(String(row.value)):{activeUntil:0,actors:[],nextCheck:now+ROOM_STANDBY_MS};
+      if(state.lastConsidered===event.id)return;
       if(state.activeUntil<=now) {state.actors=[];state.replyActive=false;}
+      const save=()=>db.prepare('INSERT OR REPLACE INTO attention VALUES(?,?)').run(event.roomId,JSON.stringify(state));
+      if(!adaptive&&state.adaptiveDue) {
+        // A disabled pilot cannot wake the room early through a persisted timer.
+        state.nextCheck=now+ROOM_STANDBY_MS;
+        delete state.ambientDue;delete state.adaptiveDue;delete state.resumePending;
+        save();
+      }
+      if(adaptive&&!addressed) {
+        // The channel resolves native targets before calling consider. A message
+        // aimed elsewhere stays public context, never a reason to wake the room.
+        if(event.mentions?.length||event.replyTo?.actorId||now-event.at>=ROOM_ACTIVE_MS) {
+          if(state.pending===event.id) {
+            delete state.pending;delete state.ambientDue;delete state.resumePending;delete state.adaptiveDue;
+            state.nextCheck=now+ROOM_STANDBY_MS;
+            save();
+          }
+          return;
+        }
+        if(!scheduled) {
+          const deadline=nextPublicCheck(state,event,now,adaptive.occupied);
+          state.nextCheck=state.pending&&state.adaptiveDue?Math.min(state.nextCheck,deadline):deadline;
+          state.pending=event.id;
+          state.adaptiveDue=true;
+          state.ambientDue=state.nextCheck;
+          save();
+          return;
+        }
+      }
       let choice:'direct'|'ambient'|undefined,queuedAmbient=false;
       if(scheduled) {
         if(state.pending!==event.id||state.nextCheck>now||state.activeUntil>now&&!state.resumePending&&!state.ambientDue)return;
@@ -118,8 +158,9 @@ export function createRoomStore(directory:string,person?:(actorId:string,roomId:
         // model decision too, but cannot extend it merely by chatting nearby.
         if(state.actors.includes(event.actorId))state.activeUntil=now+ROOM_ACTIVE_MS;
       }
-      if(state.lastConsidered===event.id)return;
       if(choice) {
+        if(adaptive&&choice==='ambient')state.lastAmbient=now;
+        delete state.adaptiveDue;
         state.pending=undefined;delete state.resumePending;delete state.ambientDue;state.nextCheck=now+ROOM_STANDBY_MS;
         state.lastActor=event.actorId;state.lastConsidered=event.id;
       } else if(!state.ambientDue||queuedAmbient)state.pending=event.id;

@@ -6,7 +6,8 @@ import {DATA_DIR} from './constants.js';
 export const SLEEP_HEARTBEAT_MS=2*3600000;
 export const SLEEP_WAKE_MESSAGES=3;
 export const SLEEP_WAKE_WINDOW_MS=5*60000;
-export function sleepStatus(now:number,world?:{awareness?:{lastSpokeAt:number;awakeUntil:number};activity?:{source:string;text:string;until:number}}) {
+type RoomWorld={awareness?:{lastSpokeAt:number;awakeUntil:number};resources?:{energy:number};activity?:{source:string;text:string;until:number;energyMode?:string}};
+export function sleepStatus(now:number,world?:RoomWorld) {
   const local=new Date(now+8*3600000),day=local.toISOString().slice(0,10),hour=local.getUTCHours();
   const midnight=Date.parse(`${day}T00:00:00+08:00`);
   const start=midnight+(hour<8?-3600000:23*3600000);
@@ -19,15 +20,22 @@ export function sleepStatus(now:number,world?:{awareness?:{lastSpokeAt:number;aw
   return {sleeping,start,end,awakeUntil,
     groupsSince:hour>=23||hour<8?Math.max(lastMorning,world?.awareness?.lastSpokeAt??0):lastMorning};
 }
+export function roomAvailability(now:number,world?:RoomWorld) {
+  const activity=world?.activity;
+  // Borrow only coarse availability from the same snapshot as the sleep gate.
+  const occupied=!!activity && activity.until>now && (activity.energyMode==='work' ||
+    activity.energyMode==='commute' || (world?.resources?.energy??0)<-10);
+  return {...sleepStatus(now,world),occupied};
+}
 export function readSleepStatus(directory=join(DATA_DIR,'character-life'),now=Date.now()) {
   const path=join(directory,'life.sqlite3');
-  if(!existsSync(path))return sleepStatus(now);
+  if(!existsSync(path))return roomAvailability(now);
   let db:DatabaseSync|undefined;
   try {
     db=new DatabaseSync(path,{readOnly:true});db.exec('PRAGMA busy_timeout=100');
     const row=db.prepare("SELECT value FROM state WHERE key='world'").get();
-    return sleepStatus(now,row?JSON.parse(String(row.value)):undefined);
-  } catch {return sleepStatus(now);} finally {db?.close();}
+    return roomAvailability(now,row?JSON.parse(String(row.value)):undefined);
+  } catch {return roomAvailability(now);} finally {db?.close();}
 }
 
 // Only new source events count. Re-reading a media update or restarting the

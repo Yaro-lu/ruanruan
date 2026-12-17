@@ -1,3 +1,4 @@
+import {lifeAudience,visibleOrigin} from './memory-audience.js';
 import { createHash } from 'node:crypto';
 import { LIFE_ACTIONS } from './life-actions.js';
 import type { LifeBatch, Activity } from './character-life.js';
@@ -36,6 +37,7 @@ const strings = (xs:unknown,maxItems:number,maxLength:number):xs is string[] => 
 const purchase = (p:any) => p && Number.isFinite(p.amount) && p.amount>0 && short(p.description,120);
 export function sceneScope(batch:LifeBatch) { return batch.choices?.find(x=>x.originScope); }
 export function sceneVisible(batch:LifeBatch, item:{originScope?:string;originPlanId?:string;forgotten?:boolean}) {
+  if(process.env.WCB_MEMORY_REVISIONS_FILE)return visibleOrigin(item,lifeAudience(batch.choices));
   const scope=sceneScope(batch);
   return !item.forgotten && (!item.originScope || item.originScope===scope?.originScope && item.originPlanId===scope?.originPlanId);
 }
@@ -145,7 +147,7 @@ export function sceneInput(batch:LifeBatch, background:string) {
       startedAt:time(batch.state.sceneReview.startedAt),endsAt:time(batch.state.sceneReview.endsAt),resumeActivity:undefined} : undefined,
     recent:recent.map(x=>({id:x.id,at:time(x.at),minutesAgo:Math.max(0,Math.floor((batch.at-x.at)/60000)),
       summary:x.summary,feeling:x.feeling,scene:historicalScene(x.scene),moodAlreadySettled:true})),
-    intentions:batch.choices?.filter(x=>x.source==='chat').map(x=>({id:x.id,text:x.text,action:x.action})),
+    intentions:batch.choices?.filter(x=>x.source==='chat' && (!process.env.WCB_MEMORY_REVISIONS_FILE||visible(x))).map(x=>({id:x.id,text:x.text,action:x.action})),
     actions:Object.fromEntries((batch.availableActions??[]).map(id=>{
       const {outcome:_legacyOutcome,...action}=LIFE_ACTIONS[id];return [id,action];
     }))};

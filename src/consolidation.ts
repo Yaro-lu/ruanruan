@@ -1,3 +1,5 @@
+import { placeholder, sameEvidence } from './memory-selection.js';
+import type { RevisionSettings } from './memory-changes.js';
 import { createConversationStore, isLongTermMemorySource, type ConversationMessage } from './conversation.js';
 import { createMemoryStore } from './memory.js';
 import { COMPANION_CONFIG } from './companion-profile.js';
@@ -15,7 +17,7 @@ import { consolidationRetries, type ConsolidationRetry } from './consolidation-r
 import type { MemoryEvent, EventInput } from './memory-events.js';
 import type { AtomicFact } from './memory-facts.js';
 
-export interface ConsolidationContext { person?: PersonContext; directory?: string; after?:number }
+export interface ConsolidationContext { revisions?:RevisionSettings; person?: PersonContext; directory?: string; after?:number }
 export interface ConsolidationBatch extends ConsolidationContext {
   messages: ConversationMessage[]; through: number; after: number; peerId?: string; roomId?: string;
   backfill?: { requestedAfter: number; target: number };
@@ -59,7 +61,7 @@ function backfillStore(directory: string, peerId: string) {
 }
 
 export function startConsolidationBackfill(accountId: string, peerId: string, after = 0, options: ConsolidationContext = {}) {
-  const memory = createMemoryStore(accountId, options.directory, options.person);
+  const memory = createMemoryStore(accountId, options.directory, options.person, 'companion', options.revisions);
   const target = createConversationStore(accountId, peerId, options.directory).latestSequence();
   backfillStore(memory.dir, peerId).start(after, target);
   return { after, target };
@@ -68,7 +70,7 @@ export function startConsolidationBackfill(accountId: string, peerId: string, af
 // Startup uses this idempotent initializer. It schedules only the archive before
 // the live boundary; ordinary new messages never restart a completed backfill.
 export function ensureConsolidationBackfill(accountId: string, peerId: string, options: ConsolidationContext = {}) {
-  const memory = createMemoryStore(accountId, options.directory, options.person), backfills = backfillStore(memory.dir, peerId);
+  const memory = createMemoryStore(accountId, options.directory, options.person, 'companion', options.revisions), backfills = backfillStore(memory.dir, peerId);
   const existing = backfills.load();
   if (existing) return existing;
   const journal = createConversationStore(accountId, peerId, options.directory);
@@ -84,19 +86,25 @@ function sourcePerson(batch: ConsolidationBatch, source: ConversationMessage): P
   const context = (source.payload as { chatContext?: ChatContext } | undefined)?.chatContext;
   if (context?.kind === 'group') {
     if (!batch.person || !context.actorId || !context.conversationId) throw Error('群聊事实需要已确认的消息说话人与入口账号');
+    if (context.conversationId !== batch.person.audience || (batch.roomId && batch.roomId !== context.conversationId))
+      throw Error('群消息与当前会话范围不符');
     return { ...batch.person, actorId: context.actorId, audience: context.conversationId };
   }
   if (batch.roomId || batch.person?.audience.endsWith('@chatroom')) {
     if (source.direction === 'in') throw Error('群消息缺少说话人，不能把事实记到当前关注的人名下');
   }
+  if (source.direction === 'in' && context?.actorId && batch.person && context.actorId !== batch.person.actorId)
+    throw Error('私聊发言人不符');
   return context?.actorId && batch.person ? { ...batch.person, actorId: context.actorId, audience: 'private' } : batch.person;
 }
 
 export function pendingConsolidation(accountId: string, peerId: string, after = 0, now = Date.now(), options: ConsolidationOptions = {}): ConsolidationBatch | undefined {
-  const memory = createMemoryStore(accountId, options.directory, options.person), meta = memory.continuity.meta();
+  const memory = createMemoryStore(accountId, options.directory, options.person, 'companion', options.revisions), meta = memory.continuity.meta();
   if (now - (meta.attempted ?? 0) < CONSOLIDATION_INTERVAL_MS) return;
   const journal = createConversationStore(accountId, peerId, options.directory), backfills = backfillStore(memory.dir, peerId);
-  if (options.backfillAfter !== undefined && backfills.load()?.requestedAfter !== options.backfillAfter) {
+  const cut=memory.factContext.policy?.forward;
+  if(cut)after=Math.max(after,cut.through);
+  if (!cut && options.backfillAfter !== undefined && backfills.load()?.requestedAfter !== options.backfillAfter) {
     backfills.start(options.backfillAfter, journal.latestSequence());
   }
   const cursor = backfills.load();
@@ -105,14 +113,15 @@ export function pendingConsolidation(accountId: string, peerId: string, after = 
   const liveStart = Math.max(after, meta.through ?? Math.max(0, journal.latestSequence() - 32));
   if (meta.through === undefined) memory.continuity.commit([], liveStart);
   const livePending = journal.latestSequence() > liveStart;
-  const backfill = !livePending && cursor?.active ? { requestedAfter: cursor.requestedAfter, target: cursor.target } : undefined;
+  const backfill = !cut && !livePending && cursor?.active ? { requestedAfter: cursor.requestedAfter, target: cursor.target } : undefined;
   const start = backfill ? Math.max(after,cursor!.through) : liveStart;
   const rows = journal.since(start, 32).filter(row => !backfill || row.seq <= backfill.target);
   if (!rows.length) {
     if (backfill) backfills.commit(backfill.requestedAfter,backfill.target,backfill.target);
-    const retries = consolidationRetries(memory.dir, peerId), retry = retries.pending();
+    const retries = consolidationRetries(memory.dir, peerId), retry = retries.pending().filter(row=>!cut || journal.byIds([row.messageId]).some(m=>m.seq>cut.through&&m.at>cut.since));
     if (retry.length) {
-      const messages = journal.byIds(retry.map(row => row.messageId)).filter(row => row.seq > after && isLongTermMemorySource(row)
+      const mask = memory.exclusions(true);
+      const messages = journal.byIds(retry.map(row => row.messageId)).filter(row => row.seq > after && mask.message(row) && isLongTermMemorySource(row)
         && redactForgotten(row.text, memory.load().forgotten ?? [], row.at) === row.text);
       const invalid = retry.filter(row => !messages.some(message => message.id === row.messageId));
       retries.finish(invalid.map(row => row.id));
@@ -125,18 +134,19 @@ export function pendingConsolidation(accountId: string, peerId: string, after = 
     return;
   }
   const batch: ConsolidationBatch = { after: start, through: rows.at(-1)!.seq, messages: [], peerId,
-    ...(options.person ? { person: options.person } : {}), ...(options.directory ? { directory: options.directory } : {}),
+    ...(options.revisions ? {revisions:options.revisions}:{}), ...(options.person ? { person: options.person } : {}), ...(options.directory ? { directory: options.directory } : {}),
     ...(backfill ? { backfill } : {}) };
   const roomId = options.person?.audience.endsWith('@chatroom') ? options.person.audience
     : (rows.find(row => (row.payload as any)?.chatContext?.kind === 'group')?.payload as any)?.chatContext?.conversationId;
   if (roomId) batch.roomId = roomId;
-  const messages = rows.filter(row => row.profile === 'companion' && isLongTermMemorySource(row)
+  const mask = memory.exclusions(true);
+  const messages = rows.filter(row => (!cut||row.at>cut.since) && row.profile === 'companion' && isLongTermMemorySource(row) && mask.message(row)
       && !row.text.trim().startsWith('/'))
       .map(row => {
         const payload = row.payload as any, subject = payload?.local_media?.subject, context = payload?.chatContext;
         let owner = options.person;
         try { owner = sourcePerson(batch, row); } catch { /* Preserve unidentified rows as context, never attribute their facts. */ }
-        const forgotten = createMemoryStore(accountId, options.directory, owner).load().forgotten ?? [];
+        const forgotten = createMemoryStore(accountId, options.directory, owner, 'companion', options.revisions).load().forgotten ?? [];
         return { ...row, text: redactForgotten(row.text, forgotten, row.at), payload: {
           ...(subject ? { local_media: { subject } } : {}), ...(context ? { chatContext: {
             kind: context.kind, conversationId: context.conversationId, conversationName: context.conversationName,
@@ -162,7 +172,7 @@ function eventContext(event: MemoryEvent) {
 }
 
 export function consolidationOptions(batch: ConsolidationBatch, accountId: string, options: Pick<CodexRunOptions, 'cwd' | 'model' | 'serviceTier'>): CodexRunOptions {
-  const memory = createMemoryStore(accountId, batch.directory, batch.person);
+  const memory = createMemoryStore(accountId, batch.directory, batch.person, 'companion', batch.revisions);
   const messages = batch.messages.filter(row => row.profile === 'companion' && isLongTermMemorySource(row));
   if (batch.summary) return withChatLlm({ ...options, ...LIFE_PROFILE, mode: 'plan', profile: 'consolidation',
     threadConfig: { ...COMPANION_CONFIG, web_search: 'disabled' },
@@ -173,7 +183,7 @@ export function consolidationOptions(batch: ConsolidationBatch, accountId: strin
   for (const row of messages.filter(row => row.direction === 'in').slice(-8)) {
     let person: PersonContext | undefined;
     try { person = sourcePerson(batch, row); } catch { continue; }
-    const owner = createMemoryStore(accountId, batch.directory, person);
+    const owner = createMemoryStore(accountId, batch.directory, person, 'companion', batch.revisions);
     for (const note of owner.recallFacts(row.text, [], 3)) {
       existing.set(`${person?.actorId ?? ''}:${note.id}`, note);
       if (existing.size >= 12) break;
@@ -182,8 +192,10 @@ export function consolidationOptions(batch: ConsolidationBatch, accountId: strin
   }
   const unresolved = consolidationRetries(memory.dir, batch.peerId ?? '').deferred().filter(row => {
     const source = createConversationStore(accountId, batch.peerId ?? '', batch.directory).byIds([row.messageId])[0];
+    const cut=memory.factContext.policy?.forward;
+    if(cut && (!source || source.seq<=cut.through || source.at<=cut.since))return false;
     if (!source || source.seq <= (batch.after && batch.backfill ? batch.after : 0) || !isLongTermMemorySource(source)) return false;
-    const owner = createMemoryStore(accountId, batch.directory, sourcePerson(batch, source));
+    const owner = createMemoryStore(accountId, batch.directory, sourcePerson(batch, source), 'companion', batch.revisions);
     return redactForgotten(source.text, owner.load().forgotten ?? [], source.at) === source.text;
   });
   batch.candidateFacts = [...existing.values()].map(fact => ({ id: fact.id, revision: fact.revision, scope: fact.scope }));
@@ -201,6 +213,7 @@ assertion=fact表示明确事实，plan表示打算，reported表示转述，unc
 
 events用于真实交流里的具体经历、约定、计划及其进展，最多4条。不要把同一计划重复写入fact。每条含messageId、evidence连续原话、action(create/change/correction/cancel/complete/reinforce/defer)、title简短名称、detail完整但简短的当前情况、state(planned/ongoing/completed/cancelled/uncertain)、可选happenedAt/scheduledAt/因果cause/importance(0到1)。新建用create；更新必须复用candidateEvents里的eventId和expectedRevision。模糊指代如“明天的事改周六”先对齐人物、时间与原事件；不要因缺少原关键词就另建计划。不确定指哪件事时用defer保留待澄清片段，不创建第二个活动计划，不能猜着覆盖。旧事件未提及的新细节不要删，修改原因只用原话支持的内容，闲聊推测不能确认为已完成。用户或阮阮自己的真实发言才是依据，人物草稿不算。importance只表示值得记住的程度，不能改变可信性；真正新增的用户交流才强化，不因检索、整理或自己的重复发言强化。
 
+同一批里先计划后有结果，可在create上设唯一batchRef（短英文编号），后续进展用同一batchRef和新的messageId，按消息先后输出，不填eventId。只在同一人明确指向同一个对象时关联，有多个可能对象就defer。每条群聊fact和事件在messageId旁标明attribution：self表示本人直接陈述自己的情况，other表示转述他人，team表示团队，unclear表示归属不清。只有self才用subject=user。other和team需有明确主体，只能转述。指代不明就省略，不能把引用、家人或团队的经历算给发言人。按来源日期标记明确的短期截止时间，不把预计完成写成已经完成。
 fact仅依据in的用户原话；observation是有来源的暂时理解；character是阮阮自己的有依据日常；task是实际任务的明确结果。纠正事实归属时分别更新各主体，不把旧事实直接转给别人。工具知识和天气资料不写入人物或用户长期事实，forgotten里的旧事实不恢复。
 
 state每条包含key、text、messageId、evidence、validForMinutes。只依据out的人物实际台词记录阮阮状态，群友说“我在吃饭”不能变成阮阮在吃饭。key为activity（当前活动，上限120分钟）、plan（安排，上限1440分钟）、attention（关注，上限4320分钟）、feeling（心情及原因，上限240分钟）、openThread（未完的事或承诺，上限10080分钟），每类最多一条，已结束时为0，时间从来源消息开始算。plan是意向，“改天吧”等客套不直接记为确定安排。
@@ -223,7 +236,7 @@ export function commitConsolidation(accountId: string, batch: ConsolidationBatch
   if (result.error) throw new Error(result.error);
   const raw = result.replyText.trim().replace(/^```(?:json)?\s*\n/u, '').replace(/\n```$/u, '');
   const value: ConsolidationDelta & { summaries?: { text: string; eventIds: string[] }[] } = JSON.parse(raw);
-  const memory = createMemoryStore(accountId, batch.directory, batch.person);
+  const memory = createMemoryStore(accountId, batch.directory, batch.person, 'companion', batch.revisions);
   if (batch.summary) {
     if (!Array.isArray(value.summaries)) throw Error('Invalid summary response');
     return { saved: memory.events.saveSummaries(memory.factContext.scope, batch.summary, value.summaries), states: 0, rejected: [] };
@@ -247,58 +260,100 @@ export function commitConsolidation(accountId: string, batch: ConsolidationBatch
       }
     });
   }
+  // Recheck after model I/O and on delayed retries, not only when composing the batch.
+  const mask = memory.exclusions(true);
+  const local = new Map<string, { event: MemoryEvent; seq: number }>();
+  const acceptedEvidence: MemoryEvent['sources'] = [];
+  const eventUpdates = individually('events', value.events ?? [], item => {
+    const source = batch.messages.find(row => row.id === item?.messageId);
+    if (!source || source.profile !== 'companion' || !isLongTermMemorySource(source)
+      || typeof item.evidence !== 'string' || !item.evidence.trim() || !source.text.includes(item.evidence)) throw Error('Event requires real source evidence');
+    const owner = createMemoryStore(accountId, batch.directory, sourcePerson(batch, source), 'companion', batch.revisions);
+    if (!mask.message(source)) throw Error('Event source withdrawn');
+    if (redactForgotten(item.evidence, owner.load().forgotten ?? [], source.at) !== item.evidence) throw Error('Forgotten event cannot be reimported');
+    const subject = (source.payload as any)?.local_media?.subject?.relation;
+    if (source.direction === 'out' && subject && subject !== 'self') throw Error('Expression media is not evidence of a real character event');
+    if (item.action === 'defer') { retryStore.defer(item, source.id); return undefined; }
+    if (placeholder(item.evidence)) throw Error('事件缺少有效原话依据');
+    if (item.attribution !== undefined && item.attribution !== 'self') throw Error('事件归属需要本人直接确认');
+    if (item.batchRef !== undefined) {
+      if (typeof item.batchRef !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(item.batchRef)
+          || item.eventId !== undefined || item.expectedRevision !== undefined) throw Error('Invalid batch reference');
+      const prior = local.get(item.batchRef);
+      if (item.action === 'create') {
+        if (prior) throw Error('Duplicate batch reference');
+      } else {
+        if (!prior || prior.seq >= source.seq) throw Error('Unresolved batch reference');
+        item = { ...item, eventId: prior.event.id, expectedRevision: prior.event.revision };
+      }
+    } else if (item.action !== 'create') {
+      const candidate = batch.candidateEvents?.find(row => row.id === item.eventId);
+      if (!candidate || candidate.revision !== item.expectedRevision) throw Error('Event revision changed; realign candidates');
+    }
+    // Only transport-derived identities participate, never model-invented names.
+    const participant = source.direction === 'out' ? 'character:ruanruan' : owner.factContext.speaker(source);
+    if(memory.factContext.policy && source.direction==='out')
+      throw Error('Outbound dialogue is not evidence of a completed life event');
+    const event = (memory.factContext.policy?owner:memory).events.apply(memory.factContext.scope, { ...item, participants: [participant],
+      source: { messageId: source.id, quote: item.evidence, at: new Date(source.at).toISOString(), speakerId: participant },
+      reinforce: source.direction === 'in' } as EventInput);
+    if (item.batchRef) local.set(item.batchRef, { event, seq: source.seq });
+    acceptedEvidence.push({messageId: source.id, at:new Date(source.at).toISOString(), quote:item.evidence, speakerId:participant});
+    return event;
+  });
   const saved = individually('upsert', value.upsert, item => {
     const source = batch.messages.find(row => row.id === item?.messageId);
     if (source?.profile !== 'companion') throw new Error('记忆来源必须属于人物对话');
     if (!isLongTermMemorySource(source)) throw new Error('工具知识和天气回复不能写入长期记忆');
     const subject = (source?.payload as any)?.local_media?.subject?.relation;
+    if (!mask.message(source)) throw Error('Memory source withdrawn');
+    if (placeholder(source.text) || (typeof item.evidence === 'string' && placeholder(item.evidence)))
+      throw Error('媒体占位不能作为记忆依据');
+    if (item?.kind === 'character' && source.direction !== 'out') throw Error('群友发言不能写入角色自述');
     if (item?.kind === 'character' && subject && subject !== 'self') throw new Error('表达用图或其他人物的画面不能变成人物自身经历');
     if (item?.kind === 'fact') {
       if (!item.fact) throw new Error('新事实必须具有独立主体和属性，不能保存复合段落');
       const source = batch.messages.find(row => row.id === item.messageId);
       if (!source) throw new Error('事实缺少消息来源');
-      const owner = createMemoryStore(accountId, batch.directory, sourcePerson(batch, source));
+      const owner = createMemoryStore(accountId, batch.directory, sourcePerson(batch, source), 'companion', batch.revisions);
       const fact: AtomicFact = { ...item.fact, evidence: item.evidence };
+      // The extraction label can reduce authority but cannot confer it.
+      // Old consolidators omit it, so always check transport identity below.
+      const attribution = item.attribution ?? item.fact.attribution;
+      if (attribution !== undefined) {
+        if (!['self', 'other', 'team'].includes(attribution) || !fact.subject?.trim())
+          throw Error('事实归属不明确');
+        const speaker = owner.factContext.speaker(source);
+        if ((owner.factContext.subject(fact.subject, source) === speaker) !== (attribution === 'self'))
+          throw Error('事实归属与消息说话人不一致');
+        if (attribution !== 'self') {
+          fact.assertion = 'reported';
+          fact.stable = false;
+        }
+      }
       // Older emitters put these optional fields beside `fact`; both shapes
       // feed the same validated atomic-fact writer.
       for (const key of ['value', 'assertion', 'validFrom', 'validTo', 'supersedes', 'topics', 'stable', 'importance', 'changeKind', 'expectedRevision'] as const) {
         if (fact[key] === undefined && item[key] !== undefined) (fact as any)[key] = item[key];
       }
+      if (fact.assertion === 'plan' && acceptedEvidence.some(s => sameEvidence(s, {
+        messageId: source.id, at: new Date(source.at).toISOString(), quote: fact.evidence, speakerId: owner.factContext.speaker(source)
+      }))) return undefined;
       if (fact.supersedes && batch.candidateFacts) {
         const candidate = batch.candidateFacts.find(row => row.id === fact.supersedes);
         if (!candidate || candidate.revision !== fact.expectedRevision) throw Error('Fact revision changed; realign candidates');
       }
       return owner.rememberFacts([fact], [source], false)[0];
     }
-    const owner = source.direction === 'in' ? createMemoryStore(accountId, batch.directory, sourcePerson(batch, source)) : memory;
+    const owner = source.direction === 'in' ? createMemoryStore(accountId, batch.directory, sourcePerson(batch, source), 'companion', batch.revisions) : memory;
     const applied = owner.applyDelivered([item], batch.messages);
     if (!applied.length) throw new Error('已遗忘的旧资料不恢复，条目未保存');
     return applied[0];
   });
-  const eventUpdates = individually('events', value.events ?? [], item => {
-    const source = batch.messages.find(row => row.id === item?.messageId);
-    if (!source || source.profile !== 'companion' || !isLongTermMemorySource(source)
-      || typeof item.evidence !== 'string' || !item.evidence.trim() || !source.text.includes(item.evidence)) throw Error('Event requires real source evidence');
-    const owner = createMemoryStore(accountId, batch.directory, sourcePerson(batch, source));
-    if (redactForgotten(item.evidence, owner.load().forgotten ?? [], source.at) !== item.evidence) throw Error('Forgotten event cannot be reimported');
-    const subject = (source.payload as any)?.local_media?.subject?.relation;
-    if (source.direction === 'out' && subject && subject !== 'self') throw Error('Expression media is not evidence of a real character event');
-    if (item.action === 'defer') { retryStore.defer(item, source.id); return undefined; }
-    if (item.action !== 'create') {
-      const candidate = batch.candidateEvents?.find(row => row.id === item.eventId);
-      if (!candidate || candidate.revision !== item.expectedRevision) throw Error('Event revision changed; realign candidates');
-    }
-    // Only transport-derived identities participate, never model-invented names.
-    const participant = source.direction === 'out' ? 'character:ruanruan' : owner.factContext.speaker(source);
-    const event = memory.events.apply(memory.factContext.scope, { ...item, participants: [participant],
-      source: { messageId: source.id, quote: item.evidence, at: new Date(source.at).toISOString(), speakerId: participant },
-      reinforce: source.direction === 'in' } as EventInput);
-    return event;
-  });
   const updates = individually('state' , value.state, entry => {
     const source = batch.messages.find(row => row.id === entry?.messageId);
     if (source?.direction !== 'out' || source.profile !== 'companion') throw new Error('人物状态只能来自已发送的人物发言，不能将用户状态移给人物');
-    if (!isLongTermMemorySource(source)) throw new Error('工具知识和天气回复不能改写人物生活状态');
+    if (!mask.message(source) || !isLongTermMemorySource(source)) throw new Error('无效来源不能改写人物生活状态');
     const subject = (source.payload as any)?.local_media?.subject?.relation;
     if (subject && subject !== 'self') throw new Error('表达用图或其他人物的画面不能改写人物状态');
     return memory.continuity.validate([entry], batch.messages)[0];
@@ -321,14 +376,14 @@ export function commitConsolidation(accountId: string, batch: ConsolidationBatch
   if (activity && batch.messages.some(row => row.id === activity.messageId && row.direction === 'out' && row.profile === 'companion')) {
     memory.life.followSpokenActivity({...activity,scope:memory.dir});
   }
-  return { saved: saved.length + eventUpdates.filter(Boolean).length, states: newest.length, rejected };
+  return { saved: saved.filter(Boolean).length + eventUpdates.filter(Boolean).length, states: newest.length, rejected };
 }
 
 // A failed whole extraction must not become an unbounded background model loop.
 // The rejected batch remains in the local queue for inspection; only three
 // attempts are allowed before advancing to new evidence.
 export function failConsolidation(accountId: string, batch: ConsolidationBatch, error: string) {
-  const memory = createMemoryStore(accountId, batch.directory, batch.person);
+  const memory = createMemoryStore(accountId, batch.directory, batch.person, 'companion', batch.revisions);
   const queue = consolidationRetries(memory.dir, batch.peerId ?? '');
   const id = queue.reject('batch', { messageId: batch.summary ? `summary:${batch.summary.signature}` : `batch:${batch.after}:${batch.through}` }, error, true);
   const exhausted = !queue.retryable(id);

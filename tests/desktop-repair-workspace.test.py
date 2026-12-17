@@ -62,6 +62,33 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('tests/demo.test.py', result['tests'])
         return result
 
+    def test_versioned_prompt_and_shared_modules_resolve_inside_isolated_snapshot(self):
+        persona=self.project/'personas/ruanruan'
+        for name in ('GENERATE.md','REVIEW.md','VERSION.json'):
+            self.put(persona/'versions/V2'/name, 'snapshot '+name)
+        (persona/'prompt-bundle').symlink_to('versions/V2')
+        for name in ('GENERATE.md','REVIEW.md'):
+            (persona/name).symlink_to('prompt-bundle/'+name)
+        (persona/'secret').symlink_to(self.project/'.env')
+        shared=self.root/'shared'
+        (self.project/'node_modules').rename(shared)
+        (self.project/'node_modules').symlink_to(shared)
+        w=repair.create_workspace(self.root/'versioned', project=self.project, data=self.data)
+        dst=Path(w['path'])/'personas/ruanruan'
+        self.assertFalse((dst/'secret').exists())
+        self.assertFalse(repair._editable('src/group-gateway/server.ts'))
+        self.assertEqual((Path(w['path'])/'node_modules').readlink(),shared)
+        for name in ('GENERATE.md','REVIEW.md'):
+            self.assertEqual((dst/name).read_text(), 'snapshot '+name)
+            self.assertEqual((dst/'prompt-bundle'/name).read_text(), 'snapshot '+name)
+            self.assertFalse((dst/name).is_symlink())
+        self.put(dst/'prompt-bundle/GENERATE.md','changed')
+        self.assertIn('protected path',repair.validate_workspace(w)['error'])
+        (persona/'prompt-bundle').unlink()
+        (persona/'prompt-bundle').symlink_to(self.root)
+        with self.assertRaisesRegex(RuntimeError,'Invalid internal'):
+            repair.create_workspace(self.root/'external', project=self.project, data=self.data)
+
     def test_snapshot_uses_working_tree_not_git_and_keeps_dependencies_outside_writable_tree(self):
         self.assertIn('current uncommitted', (self.copy / 'desktop/demo.py').read_text())
         self.assertFalse((self.copy / '.git').exists()); self.assertFalse((self.copy / '.env').exists())

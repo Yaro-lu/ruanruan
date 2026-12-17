@@ -33,11 +33,13 @@ export async function deliverImageReply(options: {
   sender: Pick<WechatSender, 'sendText' | 'sendImage'> & Partial<Pick<WechatSender, 'sendVideo'>>;
   toUserId: string; contextToken: () => string;
   onPartSent?: (part: Part) => void | Promise<void>;
+  preflight?:()=>void;
   shouldContinue?: () => boolean;
   textFirst?: boolean;
   prepareImage?: (path: string) => Promise<void>;
   optionalImage?: boolean;
   emptyImageFallback?: string;
+  guarded?: ReturnType<typeof import('../desktop/request-delivery.js').prepareDelivery>;
 }): Promise<Delivery> {
   mkdirSync(options.directory, { recursive: true, mode: 0o700 });
   const path = join(options.directory, 'image-delivery.json');
@@ -66,6 +68,7 @@ export async function deliverImageReply(options: {
     if (part.status === 'cancelled') continue;
     if (part.status === 'sending' || part.status === 'uncertain') throw new Error('图片回复的投递结果不确定，已暂停重发；请先核对微信收件');
     if (options.shouldContinue && !options.shouldContinue()) return cancel();
+    if(options.preflight)try{options.preflight();}catch{return cancel();}
     if (part.kind === 'image' && options.prepareImage) {
       try { await options.prepareImage(part.value); }
       catch (error) {
@@ -76,6 +79,13 @@ export async function deliverImageReply(options: {
         }
         atomicWrite(path, delivery); continue;
       }
+    }
+    if(options.guarded){
+      const index=delivery.parts.filter(p=>p.kind===part.kind).indexOf(part);
+      if(part.kind==='text'&&options.texts?.[index]!==part.value)throw Error('Album caption changed');
+      const key=part.kind==='text'?options.guarded.textKeys[index]:options.guarded.media(part.kind,part.value,index);
+      if(!key)throw Error('Missing approved part');
+      part.clientId=key;
     }
     let sending = false;
     const beforeSend = () => {
@@ -89,11 +99,11 @@ export async function deliverImageReply(options: {
         .some(row => row.kind === 'text' && row.value.trim() && row.status !== 'cancelled');
       if (part.kind === 'image') {
         part.acknowledgement = await options.sender.sendImage(options.toUserId, options.contextToken(), part.value,
-          { clientId: part.clientId, beforeSend, notifyRecipient });
+          { clientId: part.clientId, beforeSend, notifyRecipient, ...(options.preflight?{preflight:options.preflight}:{}) });
       } else if (part.kind === 'video') {
         if (!options.sender.sendVideo) throw new Error('视频发送器不可用');
         part.acknowledgement = await options.sender.sendVideo(options.toUserId, options.contextToken(), part.value,
-          { clientId: part.clientId, beforeSend, notifyRecipient });
+          { clientId: part.clientId, beforeSend, notifyRecipient, ...(options.preflight?{preflight:options.preflight}:{}) });
       } else {
         beforeSend();
         part.acknowledgement = await options.sender.sendText(options.toUserId, options.contextToken(), part.value, part.clientId);

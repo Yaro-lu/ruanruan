@@ -78,7 +78,14 @@ test('a user respecting a previously expressed boundary is valid reciprocal evid
 
 test('life advances without model calls, sleeps without spending and preserves a spoken scene across routine boundaries', () => {
   const store = createLifeStore(join(root, 'routine'));
-  assert.equal(store.snapshot(monday).routinePlan.phase, 'work');
+  // The persisted roster for this week has Monday off and Tuesday on a late shift.
+  const roster=store.ensureWeekPlan(monday);
+  assert.equal(roster.days[0].shift,'off');
+  assert.equal(store.snapshot(monday).routinePlan.phase,'leisure');
+  assert.equal(roster.days[1].shift,'late');
+  const shift=createLifeStore(join(root,'late-shift'));
+  shift.ensureWeekPlan(monday);
+  assert.equal(shift.snapshot(Date.parse('2026-11-03T15:00:00+08:00')).routinePlan.phase,'work');
   assert.equal(store.snapshot(monday).activity.certainty, 'planned');
   assert.equal(store.usage(monday).attempts.length, 0);
   assert.equal(store.claim(Date.parse('2026-11-02T03:00:00+08:00')), undefined);
@@ -96,7 +103,8 @@ test('model life results are bounded, idempotent, budgeted and distinct from use
   const batch = store.claim(monday)!;
   const options = lifeOptions(batch, root, join(root, 'no-persona'));
   assert.equal(options.model, 'gpt-6-luna');
-  assert.equal(options.reasoningEffort, 'medium');
+  assert.equal(options.reasoningEffort, 'low');
+  assert.equal(options.reasoningEffort,LIFE_PROFILE.reasoningEffort);
   assert.equal(options.serviceTier, 'default');
   assert.equal(options.conversation, undefined);
   const generated = result(JSON.stringify({ event: { summary: '整理门店收银台时试了新的摆放方式', feeling: '方便了不少',

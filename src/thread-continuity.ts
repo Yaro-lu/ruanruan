@@ -16,10 +16,12 @@ export function retainReviewedContext(session:Session,result:CodexRunResult) {
   return true;
 }
 
-export function retainDeliveryContext(session:Session,confirmedTexts:string[]) {
+export function retainDeliveryContext(session:Session,confirmedTexts:string[],confirmedOnly=false) {
   if(!session.threadId)return;
-  session.threadFeedback={...(session.threadFeedback?.threadId===session.threadId?session.threadFeedback:{}),
-    threadId:session.threadId,delivery:{status:'incomplete',confirmedTexts:confirmedTexts.map(text=>text.slice(0,3000)).slice(-6)}};
+  const prior=session.threadFeedback?.threadId===session.threadId?session.threadFeedback:undefined;
+  session.threadFeedback={threadId:session.threadId,
+    reviewed:confirmedOnly?{characterUpdate:null,crossDeliveries:[]}:prior?.reviewed,
+    delivery:{status:'incomplete',confirmedTexts:confirmedTexts.map(text=>text.slice(0,3000)).slice(-6)}};
   // Delivery cannot invalidate an otherwise usable model conversation.
   // A separate generation failure can still require rotation.
 }

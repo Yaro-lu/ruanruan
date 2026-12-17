@@ -16,6 +16,6 @@ node scripts/persona-version.mjs V2
 
 The command validates both files before atomically replacing `prompt-bundle`. The root GENERATE.md and REVIEW.md links follow the selected edition. The loader resolves a bundle once per snapshot, and an in-flight turn retains its captured generation/review pair. Resumed conversations receive updates on their next turn.
 
-Link an instance's `<APP_DIRECTORY>/prompt-bundle` to this directory's `prompt-bundle` to enable selection for that instance. Loose editable files remain supported; deployments using copied files must deploy both selected files together.
+Link the instance’s `<APP_DIRECTORY>/prompt-bundle` to this directory’s `prompt-bundle`. For V2 deployments using copies, include [PROFILE.md](versions/V2/PROFILE.md), GENERATE.md, REVIEW.md and VERSION.json.
 
 V2 retains the existing generation, review and optional revision model flow. Immediate feelings form within generation; persistent numerical settlement remains host-owned. Switching editions preserves memories, relationships, financial state and established events. Keep V1 as the original backup and edit V2's two files for further tuning.

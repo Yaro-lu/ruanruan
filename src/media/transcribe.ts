@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, existsSync, rmSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -134,6 +134,30 @@ export async function extractAudioForTranscription(
   ]);
 
   return outputPath;
+}
+
+// Seek to bounded samples rather than decoding the entire timeline of a long clip.
+export async function extractVideoFrames(inputPath: string, duration: number): Promise<string[]> {
+  if (!Number.isFinite(duration) || duration <= 0) return [];
+  const count = duration <= 6 ? 3 : duration <= 30 ? 5 : 7;
+  const frames: string[] = [];
+  mkdirSync(TMP_DIR, { recursive: true });
+  const deadline = Date.now()+12_000;
+  for (let i=0; i<count && Date.now()<deadline; i++) {
+    const path=join(TMP_DIR, `${randomUUID()}.jpg`);
+    const seconds = duration*(i+.5)/count;
+    try {
+      await runCommand('ffmpeg', ['-nostdin','-v','error','-threads','2','-ss',seconds.toFixed(3),
+        '-i',inputPath,'-an','-frames:v','1','-vf','scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2',
+        '-threads','1','-q:v','3',path], Math.max(500, Math.min(4000,deadline-Date.now())));
+      if (existsSync(path) && statSync(path).size>0) {
+        frames.push(path);
+        continue;
+      }
+    } catch { /* A damaged or missing sample need not suppress the other frames. */ }
+    rmSync(path,{force:true});
+  }
+  return frames;
 }
 
 export async function extractVideoPreviewImage(inputPath: string): Promise<string> {

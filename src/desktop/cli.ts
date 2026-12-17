@@ -20,6 +20,7 @@ export async function desktopCommand(action: string, args: any = {}, config = lo
     case 'hold-sending': return { hold: store.holdSending(args.reason,args.deliveryId,args.screenshotPath) };
     case 'pending-reconciliation': return { deliveries: store.pendingReconciliation() };
     case 'reconcile-receipt': return store.reconcileReceipt(args);
+    case 'begin-native-quote': return store.beginNativeQuote(args.leaseId);
     case 'active-delivery': return { delivery: store.activeDelivery(args.leaseId) };
     case 'extend-delivery': return {delivery:store.extendDelivery(args.leaseId)};
     case 'incoming': return store.incoming(args);

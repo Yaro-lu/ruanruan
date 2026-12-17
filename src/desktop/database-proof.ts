@@ -6,6 +6,7 @@ export interface DatabaseMessageProof {
   senderUsername: string; shard: string; localId: number; serverId: string;
   createdAt: number; messageType: number; text: string; fileMd5?: string;
   conversationUsername?: string; atUsernames?: string[]; displayText?: string;
+  nativeQuote?: {serverId:string; actorId:string; roomId:string};
   payment?: { kind: 'red_packet' | 'transfer'; receipt: 'unconfirmed'; amountText: string | null; description?: string };
 }
 export function databaseSourceId(proof: DatabaseMessageProof): string {

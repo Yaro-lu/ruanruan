@@ -28,6 +28,16 @@ function requiredText(path: string) {
   if (!text) throw new Error(`提示词文件为空：${path}`);
   return text;
 }
+// GENERATE.md contains the last exported profile for standalone legacy
+// readers. The running bundle always renders exactly one current profile.
+function generationText(folder:string,generation:string){
+  const marker=/^## 二、 人物档案与日常[ \t]*\r?\n[\s\S]*?(?=^## )/m;
+  if(!marker.test(generation))return generation;
+  const profile=optionalText(join(folder,'PROFILE.md'));
+  if(profile===undefined)return generation;
+  if(!profile || /^#/m.test(profile) || profile.length>4000)throw Error('Invalid PROFILE.md');
+  return generation.replace(marker,()=> '## 二、 人物档案与日常\n\n'+profile+'\n\n');
+}
 function promptBundle(directory: string) {
   const link = join(directory, PROMPT_BUNDLE_DIRECTORY);
   try { lstatSync(link); }
@@ -37,7 +47,7 @@ function promptBundle(directory: string) {
   const folder = realpathSync(link);
   const metadata = JSON.parse(requiredText(join(folder, 'VERSION.json')));
   if (!/^V[1-9]\d*$/.test(metadata.edition ?? '')) throw new Error('Invalid persona edition');
-  return { edition: String(metadata.edition), generation: requiredText(join(folder, 'GENERATE.md')),
+  return { edition: String(metadata.edition), generation: generationText(folder,requiredText(join(folder, 'GENERATE.md'))),
     review: requiredText(join(folder, 'REVIEW.md')) };
 }
 function section(text: string, title: string | readonly string[]) {
@@ -69,7 +79,7 @@ export function loadCharacterBackground(directory = DATA_DIR) {
   const bundle = promptBundle(directory);
   if (bundle) return characterBackground(bundle.generation);
   const generation = optionalText(join(directory, 'GENERATE.md'));
-  if (generation !== undefined) return characterBackground(generation);
+  if (generation !== undefined) return characterBackground(generationText(directory,generation));
   return ['persona.md', 'persona/BACKSTORY.md'].map(name => optionalText(join(directory, name)) ?? '').filter(Boolean).join('\n\n');
 }
 
@@ -78,7 +88,7 @@ export function loadPersonaSnapshot(_allowBurst: boolean, directory = DATA_DIR):
   const generation = bundle?.generation ?? optionalText(join(directory, 'GENERATE.md'));
   if (generation !== undefined) {
     if (!generation) throw new Error(`提示词文件为空：${join(directory, 'GENERATE.md')}`);
-    const instructions = generation;
+    const instructions = bundle ? generation : generationText(directory,generation);
     const reviewInstructions = bundle?.review ?? requiredText(join(directory, 'REVIEW.md'));
     const files = EDITABLE_PROMPT_FILES.map((name, index) => ({ name,
       sha256: createHash('sha256').update(index ? reviewInstructions : instructions).digest('hex') }));

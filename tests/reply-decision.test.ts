@@ -74,6 +74,8 @@ test('Codex decisions isolate the conversation and do not use the API', async ()
   const api = (async () => assert.fail('Codex decision called the API')) as typeof fetch;
   const report = await runReplyDecision({...options, replyDecisionTarget: target}, [], root,
     api as Parameters<typeof runReplyDecision>[3], async call => {
+      assert.deepEqual(call.outputSchema?.required,['should_reply','reason']);
+      assert.equal(call.outputSchema?.additionalProperties,false);
       assert.equal(call.model, target.model);
       assert.equal(call.reasoningEffort, 'low');
       assert.equal(call.ephemeral, true);

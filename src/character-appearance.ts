@@ -1,3 +1,4 @@
+import {appearanceView} from './appearance-view.js';
 import {readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -23,6 +24,9 @@ const hairTopic=/头发|发色|发型|短发|长发|刘海|马尾|狼尾|辫|染
 // Read only source-backed character memories, current self facts/events and
 // relevant delivered dialogue. Photo metadata never becomes memory evidence.
 export function appearanceSources(context:AppearanceContext):AppearanceSource[]{
+  const strict=appearanceView({accountId:context.accountId,directory:context.memoryRoot??context.directory,
+    ...(context.now!==undefined?{captureMoment:'recreated',recreatedAt:new Date(context.now).toISOString()}:{})});
+  if(strict)return strict.sources;
   const now=context.now??Date.now(),base=context.memoryRoot??join(context.directory,'memory');
   const file=join(base,createHash('sha256').update(context.accountId).digest('hex').slice(0,16),'memory.json');
   let state:any={notes:[],forgotten:[]};

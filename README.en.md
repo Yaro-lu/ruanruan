@@ -1,4 +1,4 @@
-# Ruanruan V1.2.3
+# Ruanruan V1.3.0
 
 [简体中文](README.md) | **English**
 
@@ -6,29 +6,34 @@
 
 Ruanruan reads new messages from the official Linux WeChat client and sends replies through its visible interface. She can chat privately or in groups, share media, remember earlier conversations and make plans around her shifts. A separate live API exposes the same persona to a streaming client.
 
-[Models and APIs](#model-integration-and-recommendations) · [Before deployment](#before-you-deploy) · [Deployment sequence](#deployment-sequence) · [AI deployment prompt](#copy-into-codex-or-another-coding-agent) · [Conversation examples](#conversation-examples)
+[Quick start](#quick-start-and-deployment) · [Models](#model-integration) · [Conversation examples](#conversation-examples) · [Database](docs/DATABASE.en.md) · [Release history](docs/CHANGELOG.en.md)
 
-**V1.2.3 · 2026-12-13 · Persona V2.** This release reduces idle memory writes and queue contention, fixes native mentions for punctuation-only names and Moments detection in English and Chinese, and adds optional offline alerts. New installations start with an empty database. [Update notes in Chinese](docs/UPDATES.md) · [Version history](docs/CHANGELOG.en.md) · [Database setup](docs/DATABASE.en.md) · [Deployment](docs/DEPLOYMENT.en.md)
+## What’s new in V1.3.0
 
-## Model integration and recommendations
+- Track individual questions in group conversations, associate combined replies with their source messages and check delivery receipts.
+- Keep search numbers separate from display names. When a native mention fails before sending, an eligible reply can quote the original message.
+- Use a shared V2 profile for generation, review and life simulation. Distinguish other speakers’ assumptions from the character’s own statements.
+- Record corrections with their sources and dates. Retrieve current facts separately from past events.
+- Route a single text message independently from images, tool requests and combined messages.
 
-### Which model runs where
+## Model integration
 
-These are the V1.2.3 role examples and a deployed API configuration. Check model IDs, reasoning settings and the fast tier against your provider. In API mode, M1 and M3 reach the selected provider through the local Codex runner and use that API account. With the Codex backend selected, generation uses the signed-in account. [Role configuration](character-models.example.json)
+The installer configures the base backend. See the [role settings](character-models.example.json) and [backend example](llm.example.json). Participation, factual review, revision, image generation and background jobs retain separate settings.
 
-| Stage | Reference model and settings | When and how it runs |
-| --- | --- | --- |
-| M0 participation | `gpt-5.6-luna` · `none` · `default` | Direct Responses request when participation needs a decision. Eligible private messages, native mentions and quotes go straight to generation. |
-| M1 dialogue | `gpt-6-luna` · `none` · `fast` | Codex app-server resumes the character thread, generates the reply and can look up memories or media. |
-| M2 factual review and re-review | `gpt-6-luna` · `none` · `fast` | Independent `/responses` request in API mode. Simple greetings can pass local checks. A revised draft is reviewed again. |
-| M3 revision | `gpt-6-luna` · `none` · `fast` | A separate runner session revises once when the first review identifies a specific issue. |
-| Life decisions, memory extraction and summaries | `gpt-6-luna` · `low` · `default` | Life decisions use the heartbeat backend. Background consolidation can use the selected API with `scope: character`. Local ticks and lexical searches run without a language model. |
-| Visual recovery and isolated code repair | `gpt-6.1-sol` · `high` · `default` | Configured separately. Visual recovery handles eligible GUI faults. Code repair runs in a separate Codex CLI job. Ordinary OCR uses local RapidOCR and ONNX Runtime. |
-| Optional live chat | The OpenAI example uses `gpt-6-luna` with `low` or `none` | Separate `POST /v1/chat` endpoint. Review starts off. When enabled, the OpenAI configuration defaults to `gpt-6-sol` / `medium` for review. |
+### Route text and complex tasks
+
+Use [the route example in the Chinese README](README.md#单条文字与复杂任务分流) in `providers/dialogue-generation.json` under the app data directory. Replace the example account with the `accountId` from `bridge.json` and supply the Ark endpoint. Keep the Ark key in the `apiKey` field of a separate `providers/evolving.json` file with mode `0600`.
+
+- Use `provider: "evolving"` for single text drafts with thinking disabled. Ark receives the persona instructions, current message and permitted dialogue and memory context. Use `provider: "native"` to send text to the same model as complex tasks.
+- Use `native: "codex"` for GPT-6 Luna or `native: "base"` for the base model. Evolving with a base model requires the matching protocol in `providers/structured-turn`. The DeepSeek Flash marker is `deepseek-flash-v1`.
+- Without a route file, tasks use the base backend. New tasks read the current settings. Running tasks retain their selection.
+- Run `python3 scripts/dialogue-usage.py --all` to inspect text draft usage, cache hits and tool handoffs.
+
+Media files default to the `media` folder under the app data directory. Set `WCB_MEDIA_ROOT` to use an existing library for both index refreshes and chat tasks.
 
 ### External services and credentials
 
-Text chat requires a working generation backend. To reproduce the full API configuration above, also configure an API provider for M0. Set up the optional services according to the features you need.
+Configure each optional service separately. Keep credentials in the deployment user’s private data directory.
 
 | Service | When it makes a request | What to prepare |
 | --- | --- | --- |
@@ -40,12 +45,6 @@ Text chat requires a working generation backend. To reproduce the full API confi
 | Open-Meteo | Background character weather and optional fishing location/forecast lookups | The client uses the keyless weather endpoint. Supply the character's city and optional coordinates. Chat reads the local weather cache. |
 
 SQLite, FTS5, sqlite-vec and desktop OCR run locally. A Windows streaming client supplies its own comment collector, speech synthesis and avatar. It calls the Linux dialogue API for text.
-
-### Recommendations for Chinese character dialogue
-
-**For Chinese conversations, try DeepSeek V4.1 Flash or Gemini 3.8 Flash first.** In the author's experience with this project, these models more readily produce natural Chinese phrasing, character voice and group-chat responses. This recommendation reflects the current persona prompts and conversational setting; results depend on configuration, model version and provider.
-
-Use the model ID shown by your provider or gateway. Verify Responses streaming and tool calls before switching the main dialogue.
 
 ## Quick start and deployment
 
@@ -81,7 +80,7 @@ For a fresh install on x86_64 Linux, clone the repository as the user that will 
 ### Copy into Codex or another coding agent
 
 ```text
-Deploy V1.2.3 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
+Deploy V1.3.0 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
 1. Detect an existing installation and inspect runtimes, disk, memory, ports and Docker networks. Initialize fresh private data for a new install, or back up an existing one. Scope changes to this project.
 2. List the WeChat login, owner binding, model endpoint and optional services I need. Give me the local credential filenames and permissions so I can enter secrets on the host. Configure M0–M3 from the role example and report the effective provider, model, effort and transport.
 3. Install dependencies, build the desktop and run offline checks against temporary data. Configure persona V2, data paths, subnet, systemd and manual takeover. Start the login desktop and give me the local access URL.
@@ -129,7 +128,7 @@ An emoji opens the conversation. When the other person says they miss her, Ruanr
 
 ### Abstract
 
-The engineering problem is maintaining identity, facts, relationships and behavior across repeated conversations, group interactions, media sharing and process restarts. The system separates fixed persona prompts, local dynamic state, evidence-linked memory, independent review and confirmed delivery. Models propose interpretations and responses; local code enforces identity, visibility, state constraints, asset availability and delivery evidence. This document describes implemented mechanisms and design tradeoffs, without presenting operational experience as controlled experiments or claiming unmeasured quality or latency improvements.
+The system stores the V2 profile, current activities, relationships and long-term memory separately. It assembles context within the conversation scope, checks factual claims and records WeChat receipts.
 
 ### 1. Design goals and state layers
 
@@ -214,7 +213,7 @@ The current persona does not rely on a long list of personality adjectives. It d
 
 #### 3.1 From answering tasks to reacting as a character
 
-A prompt focused only on helping tends to produce a polite service agent: answering every message, summarizing, asking follow-ups and accepting formal work. The current prompt considers activity, energy, interests and relationships before deciding whether and how much to speak. Short messages and multiple bubbles are output conventions; the underlying constraint is a reaction grounded in the current situation. Group activity windows and standby observation are maintained locally. An `@` in an email address or emoticon is not a native WeChat mention.
+Generation uses the character’s activity, energy, interests, relationships and the addressee of each message. Group replies use public context. Private conversations use contact-specific context.
 
 #### 3.2 From mood labels to layered relationships
 
@@ -239,8 +238,6 @@ Generation owns emotions, relationship attitudes, wording and the decision to sp
 | Treating an intended action as completed | Separate plans, candidates, review and actual receipts |
 | Stiff wording or unjustified refusal after review | Change grounded errors while preserving valid voice and willingness |
 | One interaction resetting mood and intimacy | Evolve shared mood, lasting relationships and short-term conflict separately |
-
-These checks validate structure and evidence, not the naturalness of every exchange. Character quality still needs realistic multi-turn replay covering false memories, unnecessary refusals, excessive enthusiasm and consistency.
 
 ### 4. Memory: authoritative records, retrieval indexes and long-term evolution
 
@@ -351,38 +348,12 @@ Generation uses character references and optional scene references. Images, SHA2
 
 Source: [media-catalog.ts](src/media-catalog.ts), [media-recognition.ts](src/media-recognition.ts), [media-state.ts](src/media-state.ts), [character-media.ts](src/character-media.ts), [generated-images.ts](src/generated-images.ts).
 
-### 6. Latency and resource optimization
+### 6. Dialogue processing and resource scheduling
 
-End-to-end latency consists of `intake/batching + context preparation + generation/tool round trips + review/revision + UI queueing + sending/receipt`. One API duration does not represent what the user experiences, and background CPU/memory contention can worsen tail latency.
-
-#### 6.1 Implemented measures
-
-| Measure | Effect and tradeoff |
-| --- | --- |
-| Incremental database intake and durable cursors | Avoid screenshot-based inbox scanning and resume after restart |
-| Same-speaker two-second quiet window | Combine consecutive input and reduce stale/repeated generations, with a short added wait |
-| New-input checks | Reject stale candidates after generation and initial review |
-| Session reuse per person/group | Reduce repeated initialization and preserve continuity; history still costs input tokens |
-| Separate role models | Current M1/M2/M3 example: gpt-6-luna / none / fast; M0 and background roles are configured separately |
-| Memory budgets, caching and fallback | Small fact/note selections, query-vector cache, short timeout and lexical fallback; no model reranker |
-| Existing local media first | Local search, matching and ledgers; existing assets can avoid image generation |
-| Asynchronous consolidation, indexing, life and generation | Move eligible work off the foreground path using new-content and idle conditions |
-| Ordinary text delivery | Focus the editor and paste in one desktop-control call. The target, draft and server receipt are still checked. |
-| Local OCR and bounded recovery | Routine GUI checks stay local; visual models run only for eligible faults |
-| OCR crops and caches | Changed-region recognition for native mentions, narrow title/send-button regions, pixel/dimension/base-frame caches and reusable idle safety checks |
-
-Fast is a configurable service tier; its latency benefit depends on the endpoint and load. Temporary measurements are not published as product guarantees.
-
-#### 6.2 Proposed next steps, not yet implemented
-
-1. **Measure per-stage p50/p95 first.** Track queueing, generation, tools, review, UI and receipts separately for text, images, speech and revision.
-2. **Evaluate batching windows by scenario.** Retain batching for consecutive messages and test shorter waits for complete short input, measuring stale replies as well as speed.
-3. **Measure existing OCR optimizations.** Compare cache hits, local crops, full safety checks and cold starts before removing more work; retain final identity, mention and receipt checks.
-4. **Compare memory latency by stage.** Use the local, embedding and vector-search timings already recorded to identify what contributes to slow turns.
-5. **Tune context under quality constraints.** Replay history to measure recall and false memories before changing chunks, candidate counts or prompts. Keep review and identity checks.
-
-These are proposals for validation, not completed features. Reducing repeated requests and wasted work takes priority over more quota or hardware.
-
+- Generation and review place stable instructions before dynamic context. The text adapter groups identical shifts and entries from the same source while retaining authors, dates and message IDs.
+- Consecutive messages from the same speaker share a batching window. A preliminary window check can run during generation. Delivery checks the conversation, mention and body again.
+- Thread retirement and memory indexing run in the background. Regular indexing can yield when a rotational drive is busy.
+- Usage reports show provider totals and estimated section sizes separately. Cached tokens are part of the input total.
 ### 7. Recovery, takeover and operating boundaries
 
 Systemd restarts workers and the durable queues resume. If an image was clicked, the target still matches, the editor cleared and the database returned no matching receipt, that image stays pending while later messages can proceed. The worker can reconcile a late receipt read-only for ten minutes. Other uncertain deliveries retain the send hold. A configured login recovery can try the remembered account and request human confirmation when required.
@@ -397,8 +368,6 @@ Voice transcripts may be wrong. Prefer existing transcripts, otherwise use cache
 
 Offline tests cover routing, batching, review, fact scopes, encoder profiles, media receipts, manual takeover, recovery and backups with mocks and temporary files/databases. The deployment guide lists a first-install subset; `npm test` runs TypeScript tests and Python desktop tests live in `tests/`. Real WeChat behavior, speech, image quality and conversational naturalness still require acceptance in the target environment.
 
-Evaluate persona consistency, evidence behind facts, privacy scope, media relevance and actual delivery, duplicates, reply p50/p95 and usage by model stage separately. Missing usage remains unknown; costs are not inferred without prices.
-
 | Purpose | Reference |
 | --- | --- |
 | Deployment and AI-assisted setup | [docs/DEPLOYMENT.en.md](docs/DEPLOYMENT.en.md) |
@@ -412,7 +381,3 @@ Evaluate persona consistency, evidence behind facts, privacy scope, media releva
 ## Credits and license
 
 Evolved from [DrDavidDa/WeChatCodex](https://github.com/DrDavidDa/WeChatCodex), retaining its author attribution and [MIT License](LICENSE). The reader integration uses [ChisBread/wechat-ai](https://github.com/ChisBread/wechat-ai); see [UPSTREAM.txt](desktop/db-worker/UPSTREAM.txt). Optional fishing knowledge retains its [source and license](third_party/bigfish/SOURCE.md). Deployers provide appropriately licensed character assets and model services; the source-code license does not grant rights to private media or third-party services.
-
-## Roadmap
-
-The supported deployment uses Linux. A Windows GUI integrating the WeChat view, memory store, interchangeable model providers and one live API address is in the backlog. [Windows roadmap](docs/ROADMAP.en.md)

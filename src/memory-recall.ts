@@ -1,4 +1,20 @@
+import { createHash, randomBytes } from 'node:crypto';
 import type { ForgottenFact } from './memory-facts.js';
+function normalized(text:string){return text.normalize('NFKC').toLowerCase().replace(/\s+/gu,'');}
+function digest(salt:string,text:string){return createHash('sha256').update(salt).update(text).digest('hex');}
+export function protectForgotten(old:ForgottenFact):ForgottenFact {
+  if(old.marker || !old.text)return old;
+  const salt=randomBytes(16).toString('hex'), text=normalized(old.text);
+  return {...old,text:'',marker:{salt,length:text.length,digest:digest(salt,text)}};
+}
+function matchesMarker(text:string,old:ForgottenFact) {
+  if(!old.marker)return false;
+  const {salt,length,digest:hash}=old.marker,value=normalized(text);
+  if(!length || length>value.length)return false;
+  for(let i=0;i<=value.length-length;i++)
+    if(digest(salt,value.slice(i,i+length))===hash)return true;
+  return false;
+}
 interface SearchableNote { id: string; kind: string; text: string; expiresAt?: string;
   priorSources?: { quote: string }[] }
 export interface RecallContext { topic?: string; recentUser?: string; pinnedIds?: string[] }
@@ -12,9 +28,13 @@ export function suppressedByForgetting(text: string, forgotten: string[]): boole
 export function redactForgotten(text: string, forgotten: (ForgottenFact | string)[], at = 0): string {
   const applicable = forgotten.filter(old => typeof old === 'string' || at <= Date.parse(old.at));
   if (!applicable.length) return text;
+  if(applicable.some(old=>typeof old!=='string' && old.marker && /[，,。；;！？!?\n]/u.test(text)
+      && matchesMarker(text,old) && !text.split(/[，,。；;！？!?\n]+/u).some(clause=>matchesMarker(clause,old))))
+    return '[已按要求遗忘]';
   return text.split(/([，,。；;！？!?\n]+)/u).map((clause, index) => {
     if (index % 2 || !clause.trim()) return clause;
     const hidden = applicable.some(old => {
+      if(typeof old!=='string'&&old.marker)return matchesMarker(clause,old);
       const quote = typeof old === 'string' ? old : old.text;
       if (quote && clause.includes(quote)) return true;
       if (typeof old !== 'string' && old.fact && old.fact.subject !== 'user'

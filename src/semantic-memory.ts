@@ -1,3 +1,4 @@
+import { selectHits, type Presented } from './memory-selection.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, openSync, closeSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -94,7 +95,7 @@ export interface ConversationIndexSource {
 }
 // Derived index only: source records remain authoritative. Reconciliation removes
 // deleted/corrected/forgotten documents before either lexical or vector lookup.
-export function createSemanticMemory(directory: string, scope: string) {
+export function createSemanticMemory(directory: string, scope: string, protectedThrough = 0) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, `semantic-${fingerprint(scope).slice(0, 16)}.sqlite3`);
 
@@ -116,6 +117,7 @@ export function createSemanticMemory(directory: string, scope: string) {
     const deletes = vectorTables(db).map(table => db.prepare(`DELETE FROM ${table} WHERE rowid=?`));
     const remove = db.prepare('DELETE FROM documents WHERE rowid=?');
     for (const row of rows) {
+      if(row.rowid<=protectedThrough)continue;
       for (const statement of deletes) statement.run(BigInt(row.rowid));
       remove.run(row.rowid);
     }
@@ -283,21 +285,21 @@ export function createSemanticMemory(directory: string, scope: string) {
       }catch(error){db.exec('ROLLBACK');throw error;}
     });
   }
-  async function index(config: EmbeddingConfig, signal?: AbortSignal, limit = 32) {
+  async function index(config: EmbeddingConfig, signal?: AbortSignal, limit = 32, current?:()=>boolean) {
     maintenance();
     const profile = embeddingProfile(config);
     const batchSize = Math.min(config.indexBatchSize ?? 64, Math.max(1, Math.trunc(limit)));
     const pending = use(db => {
       const table = ensureProfile(db, profile);
       return db.prepare(`SELECT rowid,id,hash,text FROM documents
-        WHERE rowid NOT IN (SELECT rowid FROM ${table}) ORDER BY rowid LIMIT ?`).all(batchSize);
+        WHERE rowid>? AND rowid NOT IN (SELECT rowid FROM ${table}) ORDER BY rowid LIMIT ?`).all(protectedThrough,batchSize);
     });
     if (!pending.length) return { indexed: 0, tokens: 0 };
     const client = createEmbedder(config);
     try {
       const result = await client.embed(pending.map(row => String(row.text).slice(0, 6000)), 20000, signal);
       recordUsage(result,'index');
-      if (signal?.aborted) return { indexed: 0, tokens: result.tokens };
+      if (signal?.aborted || (current && !current())) return { indexed: 0, tokens: result.tokens };
       const indexed = use(db => {
         db.exec('BEGIN IMMEDIATE');
         try {
@@ -327,7 +329,7 @@ export function createSemanticMemory(directory: string, scope: string) {
     return [...new Map(rows.map(row => [String(row.id), JSON.parse(String(row.value)) as MemoryDocument])).values()];
   }
   async function search(query: string, options: { config?: EmbeddingConfig; signal?: AbortSignal; force?: boolean;
-    validate?: (docs: MemoryDocument[]) => MemoryDocument[] } = {}) {
+    shown?: Presented; validate?: (docs: MemoryDocument[]) => MemoryDocument[] } = {}) {
     const started = performance.now();
     const timing = { localMs: 0, embeddingMs: 0, requestMs: 0, resultWaitMs: 0, vectorMs: 0, validationMs: 0 };
     const config = options.config ?? memoryEmbeddingConfig();
@@ -394,9 +396,10 @@ export function createSemanticMemory(directory: string, scope: string) {
     // Authoritative revisions are rechecked AFTER embedding completes. A stale
     // vector or summary cannot reintroduce a forgotten/corrected memory.
     const validated = options.validate ? options.validate(candidates) : candidates;
-    const hits = validated.filter(doc => active(doc) && (options.force || memoryStrength(doc) >= 0.08))
+    const ranked = validated.filter(doc => active(doc) && (options.force || memoryStrength(doc) >= 0.08))
       .sort((a, b) => (scores.get(b.id) ?? 0) * (0.65 + memoryStrength(b) * 0.35)
-        - (scores.get(a.id) ?? 0) * (0.65 + memoryStrength(a) * 0.35)).slice(0, 5);
+        - (scores.get(a.id) ?? 0) * (0.65 + memoryStrength(a) * 0.35));
+    const hits = selectHits(ranked, options.shown);
     timing.validationMs = performance.now() - start;
     return { hits, status, fallbackReason, cacheHit, queryTokens, timing,
       elapsedMs: performance.now() - started, indexed: count, profileId: profile.id, lexicalCandidates: documents.length };

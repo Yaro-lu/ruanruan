@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -15,13 +17,36 @@ import { dirname, join } from 'node:path';
 import {readSleepStatus} from '../sleep-policy.js';
 
 export function createDesktopSender(config: DesktopConfig, options: {
+  beforeAuthorize?: () => void;
   beforeSend?: (readQueue?: DesktopQueueStatusReader) => void;
   store?: ReturnType<typeof createDesktopStore>; journalDirectory?: string; journalAccountId?: string; pollMs?: number; receiptTimeoutMs?: number; mention?: {username:string;name:string}|null; participantId?:string;
 } = {}): WechatSender {
   const store = options.store ?? createDesktopStore(config);
   const context = new AsyncLocalStorage<{ thread?: string; profile: ConversationProfile; memoryPolicy?: ConversationMemoryPolicy }>();
-  async function send(peerId: string, token: string, kind: 'text' | 'image' | 'video', value: string,
-    clientId = `wcc-${randomUUID()}`, beforeSend?: () => void, mentionOnly = false): Promise<SendAcknowledgement> {
+  async function send(...args:Parameters<typeof deliver>):Promise<SendAcknowledgement> {
+    // Closing the last SQLite connection checkpoints the WAL. Keep a read-only
+    // handle on our queue for this one delivery so enqueue, claim, authorize
+    // and receipt can each commit without also tearing down the WAL. No open
+    // transaction or pinned snapshot. No change to synchronous or auto-checkpoint.
+    let queue:DatabaseSync|undefined;
+    if(config.database && existsSync(store.path)) {
+      try {
+        queue=new DatabaseSync(store.path,{readOnly:true});
+        queue.prepare('SELECT 1 FROM ui_lease LIMIT 1').get();
+      } catch {
+        // Optimization only. Schema bootstrap and error handling belong to the store.
+        try { queue?.close(); } catch {}
+        queue=undefined;
+      }
+    }
+    try { return await deliver(...args); }
+    finally {
+      // A cleanup error must never turn a confirmed send into a retry.
+      try { queue?.close(); } catch { logger.warn('Desktop queue reader cleanup deferred'); }
+    }
+  }
+  async function deliver(peerId: string, token: string, kind: 'text' | 'image' | 'video', value: string,
+    clientId = `wcc-${randomUUID()}`, beforeSend?: () => void, mentionOnly = false, preflight?:()=>void): Promise<SendAcknowledgement> {
     options.beforeSend?.();
     const guard = (readQueue: DesktopQueueStatusReader) => {
       options.beforeSend?.(readQueue);
@@ -44,7 +69,7 @@ export function createDesktopSender(config: DesktopConfig, options: {
       if (result.status === 'claimed') {
         // Recheck mode changes/cancellation immediately before the GUI operator
         // can act, rather than authorizing an image when it first enters a queue.
-        try { store.authorizeDelivery(task.id, guard); }
+        try { preflight?.(); options.beforeAuthorize?.(); store.authorizeDelivery(task.id, guard); }
         catch (e) { store.cancelUnsent(task.id, 'Delivery cancelled before UI authorization'); throw e; }
         continue;
       }
@@ -53,7 +78,9 @@ export function createDesktopSender(config: DesktopConfig, options: {
         result = store.cancelUnsent(task.id, 'Desktop send receipt timed out; inspect the UI before resending');
         break;
       }
-      await pause(options.pollMs ?? 200);
+      // The operator waits for authorization before touching the UI. Poll
+      // promptly through that handshake, then back off while waiting for proof.
+      await pause(options.pollMs ?? (result.status==='queued' ? 75 : 200));
     }
     if (result.status !== 'sent') {
       if (result.cancelCause === 'superseded') throw new SendSuperseded(result.error!);
@@ -90,7 +117,7 @@ export function createDesktopSender(config: DesktopConfig, options: {
   }
   const media = (kind: 'image' | 'video') => async (peerId: string, token: string, path: string, opts: SendMediaOptions = {}) => {
     const clientId = opts.clientId ?? `wcc-${randomUUID()}`;
-    const acknowledgement = await send(peerId, token, kind, path, clientId, opts.beforeSend);
+    const acknowledgement = await send(peerId, token, kind, path, clientId, opts.beforeSend,false,opts.preflight);
     if (opts.notifyRecipient !== false && options.mention!==null && (options.mention||config.contacts.find(c=>c.peerId===peerId)?.actorUsername) && config.contacts.find(c => c.peerId === peerId)?.kind === 'group') {
       try { await send(peerId, token, 'text', '', clientId + '-mention', undefined, true); }
       catch (error) {
@@ -115,6 +142,21 @@ export function createDesktopMonitor(config: DesktopConfig, callbacks: ChannelCa
 } = {}) {
   const store = options.store ?? createDesktopStore(config), controller = new AbortController();
   const rooms=createRoomStore(config.queueDirectory);
+  // A busy SQLite snapshot can fail before a message has been claimed.
+  // Retry only polling operations. Never retry callbacks, completion or sends.
+  async function pollQueue<T>(read:()=>T,stopped:T):Promise<T> {
+    for(let retry=0;!controller.signal.aborted;retry++){
+      try{return read();}
+      catch(error){
+        const code=(error as {errcode?:number})?.errcode;
+        if(typeof code!=='number'||(code&255)!==5||retry>=2)throw error;
+        logger.warn('Desktop inbox busy; retrying poll',{retry:retry+1});
+        try{await pause(100*(retry+1),undefined,{signal:controller.signal});}
+        catch(e){if(!controller.signal.aborted)throw e;}
+      }
+    }
+    return stopped;
+  }
   let nextStandbyCheck=0,wasSleeping=false;
   return {
     async run() {
@@ -131,14 +173,14 @@ export function createDesktopMonitor(config: DesktopConfig, callbacks: ChannelCa
           const sleep=readSleepStatus(join(dirname(config.queueDirectory),'app','character-life'));
           if(sleep.sleeping&&!wasSleeping)rooms.suspend();
           wasSleeping=sleep.sleeping;
-          if(!sleep.sleeping&&!store.status().paused)for(const due of rooms.due(Date.now(),sleep.groupsSince)) {
+          if(!sleep.sleeping&&!await pollQueue(()=>store.status().paused,true))for(const due of rooms.due(Date.now(),sleep.groupsSince)) {
             if(store.processorRooms().includes(due.roomId))continue;
             const message=store.storedIncoming(due.eventId);
             if(message)try { await callbacks.onMessage({...message,scheduledRoomCheck:true}); }
             catch(error) { logger.error('Scheduled room check failed', {room:due.roomId,error:String(error).slice(0,200)}); }
           }
         }
-        const next = store.takeIncoming();
+        const next = await pollQueue(()=>store.takeIncoming(),undefined);
         if (next) {
           try { await callbacks.onMessage(next.message); store.finishIncoming(next.seq); }
           catch (e) { store.finishIncoming(next.seq, e instanceof Error ? e.message : String(e)); }

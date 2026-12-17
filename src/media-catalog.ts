@@ -6,7 +6,7 @@ import { createMediaState } from './media-state.js';
 import type { ImageComposition } from './image-composition.js';
 import type { CharacterAppearance } from './character-appearance.js';
 
-export const MEDIA_ROOT = process.env.WCB_MEDIA_ROOT || '/mnt/D-2TB/.codex/阮阮素材';
+export const MEDIA_ROOT = process.env.WCB_MEDIA_ROOT || join(DATA_DIR, 'media');
 export interface CatalogCandidate {
   generated?: ImageComposition & {model:string;at:number;referenceAssetId?:string;provider?:'api'|'codex';orchestratorModel?:string;generationId?:string;appearance?:CharacterAppearance};
   asset_id: string; kind: 'image' | 'video'; file: string; title: string;
@@ -48,15 +48,40 @@ export function catalogFile(asset: Pick<CatalogCandidate, 'kind' | 'file'> & Par
     return path;
   } catch { return undefined; }
 }
-export function loadCatalog(root = MEDIA_ROOT): CatalogCandidate[] {
+export function eligiblePortrait(asset:CatalogCandidate) {
+  return asset.kind==='image' && asset.character_id==='ruanruan_v1' && asset.purpose!=='reaction' &&
+    !asset.meme && !/三视图|expression_sheet|表情参考|表情图谱|turnaround|model.sheet/iu.test(
+      [asset.file,asset.title,...asset.tags].join(' '));
+}
+export function verifiedAsset(asset:CatalogCandidate,root=MEDIA_ROOT){
+  if(!asset.sha256||!/^[a-f0-9]{64}$/u.test(asset.sha256))return false;
+  const actual=loadCatalog(root,true).find(item=>item.asset_id===asset.asset_id);
+  if(!actual||actual.file!==asset.file||actual.sha256!==asset.sha256||actual.kind!==asset.kind||
+     actual.character_id!==asset.character_id||actual.purpose!==asset.purpose||
+     JSON.stringify(actual.generated)!==JSON.stringify(asset.generated)||
+     (asset.kind==='image'&&(!eligiblePortrait(actual)||!eligiblePortrait(asset))))return false;
+  const path=catalogFile(actual,root);
+  if(!path)return false;
+  try{return createHash('sha256').update(readFileSync(path)).digest('hex')===actual.sha256;}catch{return false;}
+}
+export function loadCatalog(root = MEDIA_ROOT,strict=false): CatalogCandidate[] {
   try {
     const data = JSON.parse(readFileSync(join(root, '素材索引.json'), 'utf8'));
     let generated: CatalogCandidate[] = [];
     try { generated = JSON.parse(readFileSync(join(root,'生成素材索引.json'),'utf8')).media_assets ?? []; } catch {}
     const seen = new Set<string>();
+    const retired=new Set<string>();
+    if(strict)for(const row of data.retired_media_assets??[]){
+      for(const token of typeof row==='string'?[row]:[row.asset_id,row.sha256,row.file])if(token)retired.add(token);
+    }
     return [...(data.media_assets ?? []), ...generated].filter((a: CatalogCandidate) => {
       if (!/^rr_(?:image|video)_\d+$/.test(a.asset_id) || !['image', 'video'].includes(a.kind)
         || !Array.isArray(a.tags) || seen.has(a.asset_id) || !catalogFile(a, root)) return false;
+      if(strict){
+        const item=a as CatalogCandidate & {deleted?:boolean;revoked?:boolean;availability?:string};
+        if(item.deleted||item.revoked||['retired','deleted','revoked','withdrawn','missing'].includes(item.availability??'')||
+          [a.asset_id,a.file,a.sha256,a.generated?.referenceAssetId].some(k=>k&&retired.has(k)))return false;
+      }
       seen.add(a.asset_id); return true;
     });
   } catch { return []; }
@@ -71,8 +96,9 @@ export interface MediaSearchResult {
 // Model-facing search is independent of the legacy automatic keyword trigger.
 // The caller supplies the intended subject after resolving the conversation.
 export function searchMedia(query: string, owner: string,
-  options: { kind?: 'image' | 'video'; selection?: 'match' | 'random'; purpose?: 'reaction'; sceneReferenceId?: string; allowRepeat?: boolean; assetId?: string; random?: () => number } = {}, root = MEDIA_ROOT, directory = DATA_DIR): MediaSearchResult {
-  const catalog = loadCatalog(root).filter(asset => (!options.kind || asset.kind === options.kind)
+  options: { kind?: 'image' | 'video'; selection?: 'match' | 'random'; purpose?: 'reaction'; sceneReferenceId?: string; allowRepeat?: boolean; assetId?: string; strict?: boolean; random?: () => number } = {}, root = MEDIA_ROOT, directory = DATA_DIR): MediaSearchResult {
+  const catalog = loadCatalog(root,options.strict).filter(asset =>
+    (!options.strict||asset.kind!=='image'||eligiblePortrait(asset)) && (!options.kind || asset.kind === options.kind)
     && (asset.purpose === 'reaction') === (options.purpose === 'reaction')
     && (!options.sceneReferenceId || asset.scene_reference_id === options.sceneReferenceId));
   const state = createMediaState(owner, directory).snapshot();

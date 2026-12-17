@@ -1,3 +1,5 @@
+import { requireRevisionWriter, boundScope, type RevisionPolicy } from './memory-changes.js';
+import { migrateRevisions, commitRevision, head, slotOf, fingerprint } from './memory-revisions.js';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, openSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -41,11 +43,12 @@ const placeholders = (rows: unknown[]) => rows.map(() => '?').join(',');
 
 // Events are authoritative, source-backed records. The vector index and the
 // cross-event summaries below are replaceable projections of these revisions.
-export function createMemoryEventStore(directory: string) {
+export function createMemoryEventStore(directory: string, policy?:RevisionPolicy) {
   const path = join(directory, 'memory-events.sqlite3');
   function use<T>(write: boolean, absent: T, fn: (db: DatabaseSync) => T): T {
     if (!write && !existsSync(path)) return absent;
     if (write) {
+      requireRevisionWriter(policy);
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       try { closeSync(openSync(path, 'wx', 0o600)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
     }
@@ -82,21 +85,43 @@ export function createMemoryEventStore(directory: string) {
       if (!['create', 'change', 'correction', 'cancel', 'complete', 'reinforce'].includes(input.action)) throw Error('Invalid event action');
       const id = input.action === 'create' ? `ev_${digest([scopeKey, source.messageId, source.quote]).slice(0, 32)}` : text(input.eventId, 'ID', 80);
       const row = db.prepare('SELECT value,forgotten FROM events WHERE id=? AND scope=?').get(id, scopeKey);
+      if(policy?.forward && (!(Date.parse(source.at)>policy.forward.since) ||
+          db.prepare('SELECT 1 FROM events WHERE id=? AND rowid<=?').get(id,policy.forward.events)))
+        throw Error('Historical event is read-only');
       if (row?.forgotten) throw Error('Forgotten event cannot be reimported');
       const previous: MemoryEvent | undefined = row ? JSON.parse(String(row.value)) : undefined;
       const sourceKey = digest([source.messageId, source.speakerId ?? '']);
       // Retrying the same delivered evidence must not increase strength, create
       // another event, or repeatedly apply an already committed transition.
+      if(policy){
+        boundScope(policy,scope);
+        if(db.prepare(`SELECT 1 FROM event_sources s JOIN events e ON e.id=s.id WHERE e.scope=?
+            AND e.forgotten=1 AND s.message_id=? LIMIT 1`).get(scopeKey,source.messageId))
+          throw Error('Forgotten event source');
+        if(source.speakerId!==policy.actor || !input.participants.includes(policy.actor) ||
+            (previous && !previous.participants.includes(policy.actor)))throw Error('Invalid event authority');
+      }
       if (previous && db.prepare('SELECT 1 FROM event_sources WHERE id=? AND source_key=?').get(id, sourceKey)) return previous;
       if (input.action !== 'create' && (!previous || previous.revision !== input.expectedRevision)) throw Error('Event revision changed; realign candidates');
       if (previous && !input.participants.some(person => previous.participants.includes(person))) throw Error('Event update has no matching participant');
       const participants = previous?.participants ?? [...new Set(input.participants)];
       if (!participants.length || participants.length > 12) throw Error('Event participants require actual source identities');
       if (previous && Date.parse(source.at) < previous.recordedAt) throw Error('Older evidence cannot replace the current event');
+      if (previous && ['completed', 'cancelled'].includes(previous.state)
+        && input.action !== 'correction' && input.action !== 'reinforce')
+        throw Error('Closed event requires explicit correction');
+      if (previous && input.action === 'reinforce' && (
+        (input.state !== undefined && input.state !== previous.state)
+        || (input.importance !== undefined && input.importance !== previous.importance)
+        || (input.detail !== undefined && input.detail !== previous.detail)
+        || (input.title !== undefined && input.title !== previous.title)
+        || (input.scheduledAt && date(input.scheduledAt) !== previous.scheduledAt)
+        || (input.happenedAt && date(input.happenedAt) !== previous.happenedAt)
+        || (input.cause !== undefined && input.cause !== previous.cause)))
+        throw Error('Reinforcement cannot rewrite an event');
       const state = input.action === 'cancel' ? 'cancelled' : input.action === 'complete' ? 'completed'
         : input.action === 'reinforce' ? previous!.state : input.state ?? previous?.state ?? 'uncertain';
       if (!['planned', 'ongoing', 'completed', 'cancelled', 'uncertain'].includes(state)) throw Error('Invalid event state');
-      if (previous && ['completed', 'cancelled'].includes(previous.state) && input.action === 'change') throw Error('Closed event requires explicit correction, not an implicit new plan');
       const importance = input.importance ?? previous?.importance ?? 0.5;
       if (!Number.isFinite(importance) || importance < 0 || importance > 1) throw Error('Invalid event importance');
       const event: MemoryEvent = { id, scope, revision: (previous?.revision ?? 0) + 1,
@@ -107,7 +132,18 @@ export function createMemoryEventStore(directory: string) {
         change: input.action, importance,
         reinforcementCount: (previous?.reinforcementCount ?? 0) + Number(input.reinforce),
         lastReinforcedAt: input.reinforce ? Date.parse(source.at) : previous?.lastReinforcedAt ?? Date.parse(source.at),
-        recordedAt: Date.parse(source.at), sources: [...(previous?.sources ?? []), source].slice(-8) };
+        recordedAt: Date.parse(source.at), sources: [...(input.action==='correction'?[]:previous?.sources ?? []), source].slice(-8) };
+      if(policy) {
+        boundScope(policy,scope);
+        const actor=policy.actor;
+        if(!actor || actor!==source.speakerId || participants.length!==1 || participants[0]!==actor)
+          throw Error('Invalid event authority');
+        const result=commitRevision(db,'events',{scope,actor,subject:actor,authority:'self'},
+          {scope,actor,subject:actor,key:id,action:input.action==='reinforce'?'verify':'write',reason:input.action==='correction'?'corrected':'asserted',
+            source:source.messageId,expected:head(db,scopeKey,slotOf(actor,id))},
+          [source.quote,input.action,event.state,event.title,event.detail],()=>null);
+        if(result.duplicate)throw Error('Missing original event');
+      }
       const value = JSON.stringify(event), terms = memorySearchTerms([event.title, event.detail, event.cause ?? '', ...event.sources.map(s => s.quote)].join(' ')).join(' ');
       db.prepare(`INSERT INTO events VALUES(?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET
         revision=excluded.revision,state=excluded.state,at=excluded.at,value=excluded.value,terms=excluded.terms`)
@@ -141,8 +177,31 @@ export function createMemoryEventStore(directory: string) {
       WHERE v.id=? AND e.scope=? AND e.forgotten=0 ORDER BY v.revision DESC LIMIT 12`).all(id, key(scope))
       .map(row => JSON.parse(String(row.value)) as MemoryEvent));
   }
+  // Ordinary recall cannot use a discarded version as historical truth.
+  // The unfiltered history API stays available to the local audit tools.
+  function timeline(id: string, scope: MemoryScope) {
+    const rows = history(id, scope);
+    const correction = rows.findIndex(v => v.change === 'correction');
+    return correction < 0 ? rows : rows.slice(0, correction + 1);
+  }
   function forget(id: string, scope: MemoryScope) {
     return use(true, false, db => transaction(db, () => {
+      if(policy) {
+        if(policy.forward && db.prepare('SELECT 1 FROM events WHERE id=? AND rowid<=?').get(id,policy.forward.events))
+          throw Error('Historical event is read-only');
+        const s=boundScope(policy,scope),actor=policy.maintenanceReset?'maintenance:reset':policy.actor;
+        const row=db.prepare('SELECT value FROM events WHERE id=? AND scope=? AND forgotten=0').get(id,s);
+        if(!row)return false;
+        const event=JSON.parse(String(row.value)) as MemoryEvent;
+        if(!policy.maintenanceReset && (event.participants.length!==1||event.participants[0]!==actor))
+          throw Error('Cannot forget another event');
+        if(!event.participants.length)throw Error('Missing event owner');
+        for(const subject of new Set(event.participants)){
+          commitRevision(db,'events',{scope,actor,subject,authority:policy.maintenanceReset?'curator':'self'},
+            {scope,actor,subject,key:id,action:'forget',reason:'requested',source:fingerprint(['forget',id]),
+             expected:head(db,s,slotOf(subject,id))},null,()=>null);
+        }
+      }
       const changed = db.prepare("UPDATE events SET forgotten=1,revision=revision+1,value='{}',terms='' WHERE id=? AND scope=? AND forgotten=0").run(id, key(scope)).changes;
       if (!changed) return false;
       db.prepare('DELETE FROM events_fts WHERE id=?').run(id);
@@ -178,13 +237,29 @@ export function createMemoryEventStore(directory: string) {
         return valid ? [summary] : [];
       }));
   }
+  function invalidateSummaries(scope:MemoryScope) {
+    if(policy?.forward)return 0;
+    if(!policy)throw Error('Memory revisions disabled');
+    const s=boundScope(policy,scope);
+    return use(true,0,db=>transaction(db,()=>{
+      const stale=db.prepare('SELECT id,value FROM event_summaries WHERE scope=?').all(s).filter(row=>{
+        const summary=JSON.parse(String(row.value)) as EventSummary;
+        return summary.events.some(ref=>!db.prepare('SELECT 1 FROM events WHERE scope=? AND id=? AND revision=? AND forgotten=0')
+          .get(s,ref.id,ref.revision));
+      });
+      for(const row of stale)db.prepare('DELETE FROM event_summaries WHERE scope=? AND id=?').run(s,row.id);
+      if(stale.length)db.prepare('DELETE FROM summary_jobs WHERE scope=?').run(s);
+      return stale.length;
+    }));
+  }
   function summaryBatch(scope: MemoryScope, now = Date.now()) {
+    if(policy?.forward)return;
     const events = candidates(scope, '', { limit: 12, history: true }).filter(event => event.state !== 'uncertain').map(event => {
       const original = use(false, undefined as MemoryEvent | undefined, db => {
         const row = db.prepare('SELECT value FROM event_versions WHERE id=? ORDER BY revision LIMIT 1').get(event.id);
         return row ? JSON.parse(String(row.value)) as MemoryEvent : undefined;
       });
-      return original?.sources?.[0] ? { ...event, sources: [...new Map([original.sources[0], ...event.sources].map(source => [source.messageId, source])).values()] } : event;
+      return !policy && original?.sources?.[0] ? { ...event, sources: [...new Map([original.sources[0], ...event.sources].map(source => [source.messageId, source])).values()] } : event;
     });
     if (events.length < 3) return;
     const signature = digest(events.map(e => [e.id, e.revision]));
@@ -193,6 +268,7 @@ export function createMemoryEventStore(directory: string) {
     return { signature, events };
   }
   function saveSummaries(scope: MemoryScope, batch: { signature: string; events: MemoryEvent[] }, claims: { text: string; eventIds: string[] }[]) {
+    if(policy?.forward)return 0;
     if (!Array.isArray(claims) || claims.length > 3) throw Error('Invalid cross-event summary');
     return use(true, 0, db => transaction(db, () => {
       const accepted = claims.map(claim => {
@@ -210,12 +286,30 @@ export function createMemoryEventStore(directory: string) {
       return accepted.length;
     }));
   }
+  // A correction starts a fresh evidence chain. Withdraw the preceding
+  // citations from free-text recall without modifying the journal or history.
+  function correctionSources(scope: MemoryScope) {
+    return use(false, [] as string[], db => db.prepare(`SELECT DISTINCT s.message_id FROM events e
+      JOIN event_sources s ON s.id=e.id WHERE e.scope=? AND e.forgotten=0 AND e.revision>1
+      AND NOT EXISTS (SELECT 1 FROM json_each(e.value,'$.sources') c WHERE json_extract(c.value,'$.messageId')=s.message_id)
+      AND EXISTS (SELECT 1 FROM event_versions v WHERE v.id=e.id AND json_extract(v.value,'$.change')='correction'
+        AND EXISTS (SELECT 1 FROM event_versions old, json_each(old.value,'$.sources') item
+          WHERE old.id=e.id AND old.revision<v.revision AND json_extract(item.value,'$.messageId')=s.message_id))`)
+      .all(key(scope)).map(r => String(r.message_id)));
+  }
+  function related(scope: MemoryScope, ids: string[]) {
+    if (!ids.length) return [];
+    return use(false, [] as MemoryEvent[], db => db.prepare(`SELECT e.value FROM events e
+      WHERE e.scope=? AND e.forgotten=0 AND EXISTS (SELECT 1 FROM event_sources s
+        WHERE e.id=s.id AND s.message_id IN (${placeholders(ids)}))`)
+      .all(key(scope), ...ids).map(r => JSON.parse(String(r.value)) as MemoryEvent));
+  }
   function documents(scope: MemoryScope) {
     const events = use(false, [] as MemoryEvent[], db => db.prepare('SELECT value FROM events WHERE scope=? AND forgotten=0 ORDER BY at DESC LIMIT 2000').all(key(scope))
       .map(row => JSON.parse(String(row.value)) as MemoryEvent));
     return [...events.map(eventDocument), ...summaries(scope).map(summary => summaryDocument(summary, events))];
   }
-  return { path, get, apply, candidates, history, forget, forgetScope, forgetSources, summaries, summaryBatch, saveSummaries, documents };
+  return { path, timeline, related, correctionSources, migrateRevisions:()=>use(true,undefined,db=>migrateRevisions(db,'events')), get, apply, candidates, history, forget, forgetScope, forgetSources, summaries, invalidateSummaries, summaryBatch, saveSummaries, documents };
 }
 
 export function eventDocument(event: MemoryEvent): MemoryDocument {

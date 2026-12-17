@@ -40,6 +40,25 @@ class BootstrapTests(unittest.TestCase):
         handle=patch.object(driver,'bridge_call',side_effect=route_query)
         handle.start();self.addCleanup(handle.stop)
 
+    def test_profile_sync_seeds_friends_without_resyncing_whole_groups(self):
+        room={'peerId':'room','kind':'group','members':[{'username':str(i),'profile':{'nickname':'n'}} for i in range(300)]}
+        friend={'peerId':'private','kind':'private','profile':{'nickname':'n'}}
+        self.config.write_text(json.dumps({'multiUser':True,'contacts':[room,friend]}))
+        with patch.object(driver,'bridge_call') as call:
+            room['members'][120]['profile']['gender']='女'
+            room['rosterObservedAt']=123
+            friend['profile']['gender']='男'
+            driver.register_routes([room,friend])
+            call.assert_called_once_with('sync-identities',{'peerIds':['private']})
+            self.assertEqual(json.loads(self.config.read_text())['contacts'][0],room)
+            call.reset_mock()
+            room['members'][120]['profile']['gender']='男'
+            driver.register_routes([room,friend])
+            call.assert_not_called()
+            room['members'][120]['profile']['nickname']='new'
+            driver.register_routes([room,friend])
+            call.assert_called_once_with('sync-identities',{'peerIds':['room']})
+
     def test_first_prepare_keeps_bridge_disabled_and_defers_group_background(self):
         settings_path=self.data/'database.json';settings_path.write_text(json.dumps(self.settings))
         def bridge(action,args):

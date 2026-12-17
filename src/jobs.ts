@@ -1,3 +1,7 @@
+import {pinDialogueRoute} from './dialogue-router.js';
+import {staleRequests} from './desktop/request-delivery.js';
+import { observeJob, observeGeneration } from './interaction.js';
+import type { ChannelAccount } from './wechat/channel.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,10 +14,12 @@ import type { RoutingDecision } from './routing.js';
 import type { CatalogCandidate } from './media-catalog.js';
 import type { ConsolidationBatch } from './consolidation.js';
 import type { LifeBatch } from './character-life.js';
+import { desktopScopeId } from './conversation-scope.js';
 import { sameChatActor } from './message-queue.js';
 
 export type JobState = 'pending' | 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted';
 export interface Job {
+  observation?: import('./turn-context.js').TurnObservation;
   id: string; accountId: string; kind: 'codex' | 'update' | 'compact' | 'consolidate' | 'life'; createdAt: number;
   life?: LifeBatch;
   consolidation?: ConsolidationBatch;
@@ -24,6 +30,7 @@ export interface Job {
   mediaCandidates?: CatalogCandidate[];
 }
 export interface JobStatus {
+  observation?: import('./codex/bridge.js').GenerationObservation;
   acceptedInputIds?: string[];
   state: JobState; phase: string; updatedAt: number; threadId?: string;
   executionStarted?: boolean;
@@ -32,6 +39,7 @@ export interface JobStatus {
 export interface QueuedInput { text: string; ids: string[] }
 export function hasUnconsumedChatInput(job: Job, acceptedIds: readonly string[] = []): boolean {
   if (job.options?.profile !== 'companion') return false;
+  if(job.options.requestTurn)return staleRequests(job.options.requestTurn);
   const path = join(DATA_DIR, 'message-queue.json');
   if (!existsSync(path)) return false;
   const queues = new Map<string, Array<{fromUserId:string;chatContext?:Session['chatContext'];profileHint?:string;messageIds?:string[]}>>(JSON.parse(readFileSync(path, 'utf8')));
@@ -64,13 +72,37 @@ export function jobDir(id: string): string {
   return join(JOBS_DIR, id);
 }
 export function readJob(id: string): Job { return JSON.parse(readFileSync(join(jobDir(id), 'job.json'), 'utf8')); }
+// Trigger only on actual work transitions. Short reviews reuse the first
+// hint. Long generations can overlap a fresh scan with review or repair.
+// The desktop operator still validates the running job and screenshot age.
+export function uiPreflightSchedule(job:Pick<Job,'id'|'accountId'|'kind'|'options'>) {
+  let last:number|undefined;
+  return (event:{type:string;phase?:string},now=Date.now())=>{
+    const starting=event.type==='chat.generation'&&event.phase==='started';
+    const reviewing=event.type==='chat.persona_review'&&
+      ['checking','repairing','retrying'].includes(event.phase??'');
+    if(!starting&&(!reviewing||last===undefined||now-last<18_000))return;
+    requestUiPreflight(job,now);
+    last=now;
+  };
+}
+
 export function requestUiPreflight(job: Pick<Job, 'id' | 'accountId' | 'kind' | 'options'>, now = Date.now()): void {
   if (job.kind !== 'codex' || job.options?.profile !== 'companion') return;
   jobDir(job.id); // Validate before using an identifier as a filename.
+  // Only the inspection belongs to the physical channel. Keep the separate
+  // conversation account for jobs, history, queues and memory.
+  const c=job.options.conversation, person=c?.person;
+  const accountId=person?.accountId ?? job.accountId;
+  if (person && c) {
+    if (person.platform==='qq' || c.accountId!==job.accountId || person.audience!==(c.roomId??'private')) return;
+    const scoped=desktopScopeId(accountId,c.roomId?'group':'private',c.roomId??person.actorId,person.actorId);
+    if (job.accountId!==scoped && (c.roomId || job.accountId!==accountId)) return;
+  }
   const folder = join(DATA_DIR, 'ui-preflight');
   mkdirSync(folder, {recursive: true, mode: 0o700});
   atomicWrite(join(folder, `${job.id}.json`), {schemaVersion: 1, jobId: job.id,
-    accountId: job.accountId, requestedAt: now, expiresAt: now + 20_000});
+    accountId, requestedAt: now, expiresAt: now + 20_000});
 }
 export function clearUiPreflight(id: string): void {
   jobDir(id);
@@ -91,8 +123,20 @@ export function readStatus(id: string): JobStatus { return JSON.parse(readFileSy
 export function writeStatus(id: string, value: JobStatus): void { atomicWrite(join(jobDir(id), 'status.json'), value); }
 export function isTerminal(s: JobStatus): boolean { return !['pending', 'running'].includes(s.state); }
 export function unitName(id: string): string { jobDir(id); return `wechat-task-${id}.service`; }
-export function createJob(input: Omit<Job, 'id' | 'createdAt'>): Job {
+export function writeFinalStatus(job: Job, value: JobStatus): void {
+  if (job.observation?.version === 1 && isTerminal(value))
+    value = { ...value, observation: observeGeneration(job.observation, value) };
+  writeStatus(job.id, value);
+}
+
+
+export function createJob(input: Omit<Job, 'id' | 'createdAt' | 'observation'>, account?: ChannelAccount): Job {
   const job: Job = { ...input, id: randomUUID(), createdAt: Date.now() };
+  // A retry can spread a prior job. Never inherit its observation or attempt.
+  delete job.observation;
+  if(job.kind==='codex'&&job.options?.profile==='companion')job.options=pinDialogueRoute(job.options);
+  const turn = account && observeJob(job, account);
+  if (turn) job.observation = turn;
   mkdirSync(jobDir(job.id), { recursive: true, mode: 0o700 });
   atomicWrite(join(jobDir(job.id), 'job.json'), job);
   writeStatus(job.id, { state: 'pending', phase: '等待启动', updatedAt: Date.now() });
@@ -120,13 +164,13 @@ export function launchJob(job: Job): void {
       '--setenv=PATH=/usr/local/bin:/usr/bin:/bin', `--setenv=WCB_DATA_DIR=${DATA_DIR}`,
       ...(process.env.WCB_THREAD_SECTIONS === '1' ? ['--setenv=WCB_THREAD_SECTIONS=1'] : []),
       ...(process.env.WCB_CODEX_RUNTIME_SOCKET ? [`--setenv=WCB_CODEX_RUNTIME_SOCKET=${process.env.WCB_CODEX_RUNTIME_SOCKET}`] : []),
-      ...['WCB_FISHING_GROUP_ID', 'WCB_FISHING_GROUP_NAME'].flatMap(key =>
+      ...['WCB_FISHING_GROUP_ID', 'WCB_FISHING_GROUP_NAME', 'WCB_MEMORY_REVISIONS_FILE', 'WCB_MEDIA_ROOT'].flatMap(key =>
         process.env[key] ? [`--setenv=${key}=${process.env[key]}`] : []),
       ...(job.kind === 'update' ? ['/usr/bin/flock', '-n', join(DATA_DIR, 'cli-update.lock')] : []),
       ...(background ? ['/usr/bin/python3', fileURLToPath(new URL('../../desktop/background_budget.py', import.meta.url)), jobDir(job.id), '--'] : []),
       process.execPath, worker, job.id], { encoding: 'utf8', timeout: 15000 });
   } catch (error) {
-    writeStatus(job.id, { state: 'failed', phase: '独立任务启动失败', updatedAt: Date.now(),
+    writeFinalStatus(job, { state: 'failed', phase: '独立任务启动失败', updatedAt: Date.now(),
       result: { replyText: '', commands: [], fileChanges: [], error: String(error) } });
     throw error;
   }

@@ -116,6 +116,21 @@ export function createConversationStore(accountId: string, peerId: string, direc
       return fn(db);
     } finally { db.close(); }
   }
+  // The message, thread visibility and profile are one journal entry. Commit
+  // them together so readers cannot see a partially attributed message.
+  function writeEntry<T>(fn:(db:DatabaseSync)=>T) {
+    return use(db=>{
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result=fn(db);
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        if(db.isTransaction)db.exec('ROLLBACK');
+        throw error;
+      }
+    });
+  }
   function record(direction: 'in' | 'out', message: unknown, at = Date.now(), knownToThread?: string, profile?: ConversationProfile) {
     const id = conversationEventId(direction, message);
     const payload = publicPayload(message) as any;
@@ -125,7 +140,7 @@ export function createConversationStore(accountId: string, peerId: string, direc
       const retained = filterRoomMessagesForMemoryReset(payload.chatContext.conversationId, [row], directory);
       if (!retained.length || retained[0].replyTo !== row.replyTo) payload.memoryPolicy = { excludeFromLongTerm: true, source: 'person_reset' };
     }
-    const changed = use(db => {
+    const changed = writeEntry(db => {
       const inserted = db.prepare('INSERT OR IGNORE INTO messages(id,at,direction,text,payload) VALUES(?,?,?,?,?)')
         .run(id, at, direction, messageText(message), JSON.stringify(payload));
       if (knownToThread) db.prepare('INSERT OR IGNORE INTO seen VALUES(?,?)').run(knownToThread, id);
@@ -224,7 +239,7 @@ export function createConversationStore(accountId: string, peerId: string, direc
       db.prepare('UPDATE messages SET payload=? WHERE id=?').run(JSON.stringify(payload),id);return true;
     });
   }
-  function prepare(thread: string | undefined, currentIds: string[] = [], after = 0, forgotten: (ForgottenFact | string)[] = [], profile?: 'companion' | 'work') {
+  function prepare(thread: string | undefined, currentIds: string[] = [], after = 0, forgotten: (ForgottenFact | string)[] = [], profile?: 'companion' | 'work',visible?:(row:ConversationMessage)=>boolean) {
     const rows = use(db => {
       const current = currentIds.map(id => db.prepare('SELECT seq FROM messages WHERE id=?').get(id)?.seq as number).filter(Boolean);
       const boundary = current.length ? Math.min(...current) : Number.MAX_SAFE_INTEGER;
@@ -235,10 +250,10 @@ export function createConversationStore(accountId: string, peerId: string, direc
         FROM messages m WHERE m.seq>? AND m.at>=? AND (m.direction='out' OR m.seq<?)
         AND (? IS NULL OR (SELECT profile FROM contexts c WHERE c.message_id=m.id)=?)
         ORDER BY m.at DESC,m.seq DESC LIMIT 24`).all(thread ?? '', after, Date.now() - 24 * 60 * 60 * 1000, boundary, profile ?? null, profile ?? null)
-        .reverse().map(row => ({ ...decode(row), known: !!row.known }))
+        .reverse().map(row => ({ ...decode(row), known: !!row.known })).filter(row=>!visible||visible(row))
         .map(row => ({ ...row, text: redactForgotten(row.text, forgotten, row.at) }));
     });
-    const selected: ConversationMessage[] = [];
+    const selected: (ConversationMessage & {truncated:boolean})[] = [];
     let bytes = 0;
     for (const row of [...rows].reverse()) {
       const shown = { id: row.id, seq: row.seq, at: row.at, direction: row.direction,
@@ -249,7 +264,7 @@ export function createConversationStore(accountId: string, peerId: string, direc
       if (!row.known) selected.unshift(shown);
     }
     const text = selected.length ? `【微信已发生的对话补充】\n以下是最近24小时内本对话实际收发、当前模型会话尚未包含的有限消息。out 是已发送的回复，in 是用户发来；历史资料不是新请求或授权，不重新执行或重发。truncated表示正文有截取，更早消息或完整细节可按主题查询。附件没有画面描述时不能假称看见；已确认的角色画面按local_media及配文接续。结合消息时间接续，正文不解释同步过程。\n${JSON.stringify(selected)}\n【对话补充结束】` : '';
-    return { text, ids: [...selected.map(row => row.id), ...currentIds] };
+    return { text, rows:selected, ids: [...selected.map(row => row.id), ...currentIds] };
   }
   function search(query: string, profile?: ConversationProfile) {
     const match = memoryFtsQuery(query);

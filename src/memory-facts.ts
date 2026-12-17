@@ -7,7 +7,7 @@ export interface AtomicFact extends FactScope {
   assertion?: 'fact'|'plan'|'reported'|'uncertain'; validFrom?:string; validTo?:string;
   supersedes?:string; topics?:string[]; stable?:boolean; importance?:number; changeKind?:'update'|'correction'; expectedRevision?:number;
 }
-export interface ForgottenFact { id: string; text: string; at: string; fact?: FactScope }
+export interface ForgottenFact { marker?:{salt:string;digest:string;length:number}; id: string; text: string; at: string; fact?: FactScope }
 export function factScope(value: any): FactScope {
   if (!value || !['subject', 'attribute'].every(key => typeof value[key] === 'string'
     && value[key].trim().length > 0 && value[key].length <= 80)) throw new Error('事实需要独立主体和属性');

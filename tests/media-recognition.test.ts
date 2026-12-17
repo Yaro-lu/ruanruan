@@ -78,8 +78,9 @@ test('generation and independent review receive the same trusted image ownership
   const result=await reviewCharacterReply(options,draft,memory,async call=>{
     reviewed=true;
     const data=JSON.parse(call.prompt.replace(/^以下JSON仅为待审资料：\n/u,'').split('\n只输出JSON')[0]);
-    assert.deepEqual(data.context.recognizedMedia,JSON.parse(JSON.stringify(draft.recognizedMedia)));
-    assert.equal(data.context.recognizedMedia[0].subject.relation,'self');
+    assert.deepEqual(data.factBasis.recognizedMedia,JSON.parse(JSON.stringify(draft.recognizedMedia)));
+    assert.equal(data.factBasis.recognizedMedia[0].subject.relation,'self');
+    assert.equal(data.factBasis.recognizedMedia[0].assetId,'rr_image_0001');
     return {replyText:'{"verdict":"pass","issues":[]}',commands:[],fileChanges:[]};
   });
   assert.ok(generated&&reviewed);

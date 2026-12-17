@@ -1,5 +1,10 @@
+import { createIndexPressure } from './memory-io.js';
+import { currentMemory } from './memory-delivery.js';
+import {prepareDelivery} from './desktop/request-delivery.js';
 import { createProactiveRuntime } from './proactive-runtime.js';
-import { createGeneratedImageQueue, generateCharacterImage, imageGenerationConfig, type ImageTask } from './generated-images.js';
+import {verifiedAsset} from './media-catalog.js';
+import {revisionSettings,appearanceSettings} from './memory-changes.js';
+import { currentImageTask,createGeneratedImageQueue, generateCharacterImage, imageGenerationConfig, type ImageTask } from './generated-images.js';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -44,12 +49,14 @@ import { createConversationStore } from './conversation.js';
 import { COMPANION_BASE, CHARACTER_CONFIG, conversationOptions } from './companion-profile.js';
 import { pendingConsolidation, consolidationOptions, commitConsolidation, failConsolidation, ensureConsolidationBackfill, CONSOLIDATION_IDLE_MS, CONSOLIDATION_INTERVAL_MS } from './consolidation.js';
 import { createLifeStore, LIFE_PROFILE } from './character-life.js';
+import { beginRequests, dialogueScope, markTurn, acknowledgeDraft } from './desktop/request-ledger.js';
 import { deliverChatMessages } from './utils/chat-reply.js';
 import { memoryEmbeddingConfig } from './embeddings.js';
 import { createMemoryIndexQueue, memoryIndexChanges } from './memory-index-queue.js';
 import { characterDeliveryBlockedReason, needsCharacterReview,hasCharacterApproval } from './character-review.js';
 import {retainRuntimeFailure} from './runtime-notice.js';
 import { resolveCharacterMedia } from './character-media.js';
+import { currentDialogueProvider } from './dialogue-router.js';
 import { selectedChatLlm } from './llm.js';
 import { fishingMemoryPolicy } from './fishing.js';
 import { deploymentHeld } from './desktop/deployment-hold.js';
@@ -119,6 +126,7 @@ async function runDaemon(): Promise<void> {
   const foregroundBusy = () => [...runtimes.values()].some(({account, session}) =>
     session.state === 'processing' || !!session.activeJobId || !!session.workJobId
     || (!session.queuePaused && !!queuedMessages.get(account.accountId)?.length));
+  const postponeIndex = createIndexPressure(DATA_DIR);
   indexQueue = createMemoryIndexQueue({
     busy: () => desktopDeployHeld() || proactiveBusy() || foregroundBusy(),
     blocked: id => !!runtimes.get(id)?.session.backgroundJobId || !!queuedMessages.get(id)?.length,
@@ -126,8 +134,17 @@ async function runDaemon(): Promise<void> {
       const { account, session } = runtimes.get(id)!;
       const peer = session.jobFromUserId ?? account.userId;
       if (!peer || loadPersonaSnapshot(true)?.version !== 'ruanruan-core-v6') return 'done';
+      if(revisionSettings(id,DATA_DIR)?.readOnly)return 'done';
       const config = memoryEmbeddingConfig();
       const index = createMemoryStore(id, undefined, account.person).semantic(peer, session.conversationAfter);
+      if(index.reconcile){
+        const sync=await index.reconcile(signal,config??undefined,(domain,consumer)=>
+          logger.warn('Memory sync requires intervention',{domain,consumer}));
+        if(signal.aborted || sync.more)return 'more';
+        if(sync.advanced)return 'done';
+      }
+      // Revision invalidation above takes priority over load shedding.
+      if (signal.aborted || postponeIndex(id)) return 'more';
       if (!config) { index.refresh(); return 'done'; }
       const result = await index.index(config, signal);
       if (result.indexed) logger.info('Memory embeddings indexed', result);
@@ -207,6 +224,7 @@ async function runDaemon(): Promise<void> {
         const delivery=await destination.inThread(session.threadId,()=>deliverAlbumReply({directory:join(DATA_DIR,'generated-images',task.id),
           images:[path],texts:task.proposal.caption?[task.proposal.caption]:[],accountId:task.accountId,peerId:task.peerId,jobId:`generated:${task.id}`,
           asset:task.asset,sender:destination,toUserId:task.peerId,contextToken:()=>session.jobContextToken??readJob(task.id).contextToken,
+          preflight:()=>{if(!currentImageTask(task))throw Error('Generated image no longer verified');},
           shouldContinue:()=>canSend(task)&&canDeliver(task)}),'companion', fishingMemoryPolicy({profile:'companion',
             conversation:{accountId:task.accountId,peerId:task.peerId,roomId:context?.kind==='group'?context.conversationId:undefined}}));
         return delivery.parts.some(part=>part.kind==='image'&&part.status==='sent');
@@ -281,10 +299,12 @@ export async function handleMessage(
   const messageId = journal.record('in', msg, msg.create_time_ms || Date.now(), undefined,
     isSlashCommand || command || approvalReply ? 'control' : profile);
   let inputIds=[messageId];
+  let occupied=false;
   if(account.transport==='desktop'&&profile==='companion') {
     const sleep=readSleepStatus();
     if(msg.chatContext?.kind==='group') {
       if(sleep.sleeping||(msg.create_time_ms??Date.now())<sleep.groupsSince)return;
+      occupied=sleep.occupied;
     } else if(sleep.sleeping) {
       inputIds=createSleepInbox().accept(account.accountId,msg.from_user_id,messageId,msg.create_time_ms||Date.now());
       if(!inputIds.length)return;
@@ -303,7 +323,9 @@ export async function handleMessage(
     const event=msg.roomEventId?rooms.event(msg.chatContext.conversationId,msg.roomEventId):undefined;
     if(msg.contextOnly||!event){scheduleMemory(account,session,sessionStore,config);return;}
     if(session.activeJobId&&msg.scheduledRoomCheck)return;
-    const participation=rooms.consider(event,!!msg.addressed,Date.now(),msg.scheduledRoomCheck,true);
+    const adaptive=profile==='companion' && dialogueScope(account,msg.chatContext)?.adaptive;
+    const participation=rooms.consider(event,!!msg.addressed,Date.now(),msg.scheduledRoomCheck,true,
+      adaptive?{occupied}:undefined);
     if(!participation){scheduleMemory(account,session,sessionStore,config);return;}
     msg.chatContext={...msg.chatContext,participation};
     session.chatContext=msg.chatContext;
@@ -424,6 +446,8 @@ export async function handleMessage(
         catch { logger.warn('Could not send compaction busy notice; preserving incoming message'); }
       }
     }
+    const ledger=profile==='companion'&&dialogueScope(account,msg.chatContext);
+    if(ledger)beginRequests(ledger,inputIds);
     enqueueChatMessage(queuedMessages, account.accountId, { userText, media, fromUserId, contextToken, messageIds: inputIds, profileHint: profile, chatContext:msg.chatContext });
     saveQueue();
     drainQueue(account, session, sessionStore, sender, config);
@@ -631,9 +655,12 @@ async function sendToCodex(
     const scope = profile === 'work' ? workSession(session) : { ...session,chatContext:currentChat };
     const chatDirectory = join(DATA_DIR, 'chat-workspace');
     if (profile === 'companion') mkdirSync(chatDirectory, { recursive: true, mode: 0o700 });
+    const ledger=profile==='companion'&&dialogueScope(account,currentChat);
+    const requestTurn=ledger&&messageIds?.length?beginRequests(ledger,messageIds):undefined;
     const job = createJob({ accountId: account.accountId, kind: 'codex', userText, routing: profile === 'work' ? routing : undefined,
       mediaCandidates,
       fromUserId, contextToken, session: scope, tempFiles: [...tempFiles], options: {
+        ...(requestTurn?{requestTurn}:{}),
         profile, prompt, cwd: profile === 'companion' ? chatDirectory : cwd, threadId: scope.threadId,
         ...(profile === 'companion' ? { baseInstructions: COMPANION_BASE, threadConfig: CHARACTER_CONFIG } : {}),
         conversation: { label:currentChat?.kind==='group'?currentChat.conversationName:currentChat?.person?.preferredName??currentChat?.actorName??currentChat?.conversationName,
@@ -641,7 +668,7 @@ async function sendToCodex(
         ...entry, roomContext, referencedContext,
         personaContext: persona ? { version: persona.version, fingerprint: persona.fingerprint, files: persona.files, bytes: persona.bytes } : undefined,
         mode: profile === 'companion' ? 'plan' : mode, images: imagePaths,
-      } });
+      } }, account);
     if (profile === 'work') { session.workJobId = job.id; session.state = 'idle'; }
     else session.activeJobId = job.id;
     session.pendingRequest = undefined;
@@ -692,7 +719,7 @@ function drainQueue(
   if(active && (active.options?.profile!=='companion'||isTerminal(inspectJob(active.id))))return false;
   if(!active&&session.state==='processing')return false;
   const eligible=(row:QueuedCodexMessage)=>active
-    ? row.profileHint!=='work' && !row.media && row.offeredTo!==active.id && sameChatActor(row,{fromUserId:active.fromUserId,chatContext:active.session.chatContext})
+    ? !active.options?.requestTurn && row.profileHint!=='work' && !row.media && row.offeredTo!==active.id && sameChatActor(row,{fromUserId:active.fromUserId,chatContext:active.session.chatContext})
     : !session.workJobId || (row.profileHint??conversationProfile(row.userText,chooseRoute(row.userText,session,config,!!row.media),session))==='companion';
   const index=nextChatBatchIndex(queue,eligible);
   const next = index < 0 ? undefined : queue?.[index];
@@ -737,7 +764,11 @@ function scheduleIdleCompaction(
     const characterThread = !!chatOptions || (session.companionVersion ?? 0) >= 4;
     // The next real turn will rebuild delivered history on the selected
     // backend. Do not spend the old backend's quota compacting that old thread.
-    if (characterThread && (chatOptions?.llmProvider ?? 'codex') !== selectedChatLlm(undefined, 'generation').id) return;
+    if (characterThread) {
+      const base = selectedChatLlm(undefined, 'generation').id;
+      const current = chatOptions ? currentDialogueProvider(chatOptions, base) : base;
+      if ((chatOptions?.llmProvider ?? 'codex') !== current) return;
+    }
     session.lastCompactionTokens = session.contextTokens;
     const job = createJob({ accountId: account.accountId, kind: 'compact', userText: '',
       fromUserId: session.jobFromUserId ?? account.userId, contextToken: session.jobContextToken ?? '',
@@ -771,9 +802,10 @@ function scheduleMemory(account: ChannelAccount, session: Session, store: Return
     if ((desktopDeployHeld() || proactiveBusy()) || session.activeJobId || session.workJobId || session.backgroundJobId || session.queuePaused || queuedMessages.get(account.accountId)?.length) return;
     const peer = session.jobFromUserId ?? account.userId;
     if (!peer) return;
+    if(revisionSettings(account.accountId,DATA_DIR)?.readOnly)return;
     const remaining = (createMemoryStore(account.accountId,undefined,account.person).continuity.meta().attempted ?? 0) + CONSOLIDATION_INTERVAL_MS - Date.now();
     if (remaining > 0) { scheduleMemory(account, session, store, config, remaining + 50); return; }
-    ensureConsolidationBackfill(account.accountId,peer,{person:account.person,after:session.conversationAfter});
+    if(!revisionSettings(account.accountId,DATA_DIR)?.forward)ensureConsolidationBackfill(account.accountId,peer,{person:account.person,after:session.conversationAfter});
     const batch = pendingConsolidation(account.accountId, peer, session.conversationAfter,Date.now(),{person:account.person});
     if (!batch) return;
     if (!batch.messages.length && !batch.summary) { scheduleMemory(account, session, store, config); return; }
@@ -840,6 +872,7 @@ export async function watchJob(
   watching.add(id);
   let typing = initialTyping;
   let deliveryProgress:(()=>string[])|undefined;
+  let confirmedOnly=false;
   let releaseStalledJob = false;
   try {
     const job = readJob(id);
@@ -869,6 +902,13 @@ export async function watchJob(
           scheduleMemory(account, session, store, config);
           return;
         }
+        const requestTurn=s.result?.requestTurn??job.options?.requestTurn;
+        if(requestTurn){
+          const r=s.result;
+          const outcome=s.state==='stopped'?'stopped':s.state!=='completed'||!r||r.error?'failed':
+            r.superseded?'superseded':r.replyDisposition==='no_reply'&&!characterDeliveryBlockedReason(job.options,r)?'quiet':undefined;
+          if(outcome)markTurn(requestTurn,id,outcome);
+        }
         const modeChanged = (job.session.modeRevision ?? 0) !== (session.modeRevision ?? 0);
         if (job.kind === 'codex' && s.session) {
           acceptThread(session, s.session, job.options?.profile === 'work');
@@ -896,7 +936,7 @@ export async function watchJob(
           const accepted = createConversationStore(account.accountId, job.fromUserId).byIds(acceptedIds)
             .filter(row => !original.messageIds?.includes(row.id)).map(row => ({ ...original, userText: row.text,
               media: undefined, messageIds: [row.id] }));
-          if (requeueSupersededBatch(queue, original, accepted)) {
+          if (!requestTurn&&requeueSupersededBatch(queue, original, accepted)) {
             queuedMessages.set(account.accountId, queue); saveQueue();
           }
           if(!retainSupersededContext(session,s.result))session.rotateBeforeNext = true;
@@ -910,6 +950,7 @@ export async function watchJob(
         }
         const blocked=characterDeliveryBlockedReason(job.options,s.result);
         if(blocked) {
+          if(requestTurn&&s.state==='completed')markTurn(requestTurn,id,'failed');
           session.lastJobId=id;if(session.activeJobId===id)session.activeJobId=undefined;
           session.state='idle';store.save(account.accountId,session);
           logger.warn('Character reply retained without delivery',{id,error:blocked,review:s.result?.characterReview});
@@ -936,18 +977,32 @@ export async function watchJob(
         if (selectedPath && selected.asset) {
           if (selected.asset.kind === 'image') attachments.images.push(selectedPath); else videos.push(selectedPath);
         }
+        const binding=s.result?.memoryBinding;
+        if(binding && (!currentMemory(binding)|| (account.transport==='desktop' && !requestTurn?.memory)))
+          throw Error('Memory authorization unavailable');
         const reply = planChatReply(attachments.text, allowBurst);
-        const shouldContinue = () => (job.session.modeRevision ?? 0) === (session.modeRevision ?? 0)
+        if(requestTurn&&!modeChanged)acknowledgeDraft(requestTurn,id,s.result?.answerCoverage,reply.messages,
+          s.result?.characterReview?.approvedReplyHash,s.result?.replyText);
+        const recipient=session.jobFromUserId??job.fromUserId;
+        if(requestTurn&&recipient!==requestTurn.scope.peer)throw Error('Dialogue destination changed');
+        const guarded=requestTurn&&!modeChanged&&s.result&&s.result.replyDisposition!=='no_reply'?
+          prepareDelivery(requestTurn,id,{raw:s.result.replyText,approval:s.result.characterReview?.approvedReplyHash,
+            texts:reply.messages,answers:s.result.answerCoverage,images:attachments.images,videos,context:replyContext,
+            mention:context?.kind==='group'&&context.participation==='direct'?context.actorId:undefined}):undefined;
+        const shouldContinue = () => (!binding||currentMemory(binding)) && (job.session.modeRevision ?? 0) === (session.modeRevision ?? 0)
           && !(account.transport==='desktop'&&job.session.chatContext?.kind==='group'&&readSleepStatus().sleeping)
-          && (job.options?.profile !== 'companion' || !queuedMessages.get(account.accountId)?.some(row=>
+          && (job.options?.profile !== 'companion' || !!guarded || !queuedMessages.get(account.accountId)?.some(row=>
             sameChatActor(row,{fromUserId:job.fromUserId,chatContext:job.session.chatContext})));
         const journal = createConversationStore(account.accountId, session.jobFromUserId ?? job.fromUserId);
         const beforeDelivery = journal.latestSequence();
-        deliveryProgress=()=>journal.since(beforeDelivery,100).filter(row=>row.direction==='out').map(row=>row.text);
+        confirmedOnly=requestTurn?.scope.evidence===true;
+        const sentForTurn=()=>guarded?journal.byIds(guarded.journalIds).filter(row=>row.direction==='out'&&row.profile==='companion'):
+          journal.since(beforeDelivery,100).filter(row=>row.direction==='out');
+        deliveryProgress=()=>sentForTurn().map(row=>row.text);
         try {
         if (!modeChanged) await sender.inThread(s.result?.error ? undefined : s.result?.threadId, async () => {
         if (attachments.images.length || videos.length) {
-          const delivery = await deliverAlbumReply({ directory: jobDir(id), images: attachments.images, texts: reply.messages.filter(message => message.trim()),
+          const delivery = await deliverAlbumReply({ directory: jobDir(id), guarded, images: attachments.images, texts: reply.messages.filter(message => message.trim()),
             videos,
             ...(selected.asset?.purpose === 'reaction' ? { textFirst: account.transport !== 'desktop', optionalImage: true, emptyImageFallback: '',
               prepareImage: async () => {
@@ -957,14 +1012,17 @@ export async function watchJob(
               } } : {}),
             accountId: account.accountId, peerId: session.jobFromUserId ?? job.fromUserId, jobId: id,
             asset: selectedPath ? selected.asset : undefined,
+            ...(selected.asset?.kind==='image'&&selected.asset.purpose!=='reaction'&&appearanceSettings(account.accountId,DATA_DIR)?
+              {preflight:()=>{if(!verifiedAsset(selected.asset!))throw Error('Catalog photograph withdrawn');}}:{}),
             sender, toUserId: session.jobFromUserId ?? job.fromUserId,
             contextToken: () => replyContext, shouldContinue });
-          if (delivery.cancelled) retainDeliveryContext(session,deliveryProgress!());
+          if (delivery.cancelled) retainDeliveryContext(session,deliveryProgress!(),confirmedOnly);
         } else {
+          let part=0;
           const delivery = await deliverChatMessages(reply.messages,
-            message => sender.sendText(session.jobFromUserId ?? job.fromUserId, replyContext, message),
+            message => sender.sendText(recipient, replyContext, message,guarded?.textKeys[part++]),
             { shouldContinue, gapMs: job.options?.profile === 'companion' && (s.result?.timing?.elapsedMs ?? 0) < 8000 ? 450 : 0 });
-          if (delivery.interrupted) retainDeliveryContext(session,deliveryProgress!());
+          if (delivery.interrupted) retainDeliveryContext(session,deliveryProgress!(),confirmedOnly);
         }
         }, s.result?.error ? 'control' : job.options?.profile === 'work' ? 'work' : 'companion',
           fishingMemoryPolicy(job.options));
@@ -988,7 +1046,7 @@ export async function watchJob(
             try {
               const memory = createMemoryStore(account.accountId,undefined,account.person);
               const inputs = journal.byIds([...(job.options.conversation?.messageIds ?? []), ...(s.result.acceptedInputIds ?? [])]);
-              const sent = journal.since(beforeDelivery, 100).filter(row => row.direction === 'out');
+              const sent = sentForTurn();
               if(s.result.characterUpdate?.cancelImageTaskId && (sent.length||s.result.replyDisposition==='no_reply'))
                 createGeneratedImageQueue().cancel(s.result.characterUpdate.cancelImageTaskId,account.accountId,session.jobFromUserId??job.fromUserId);
               const generation=selected.generation;
@@ -1036,7 +1094,7 @@ export async function watchJob(
       session.lastJobId = id;
       if (session.workJobId === id) { session.lastWorkJobId = id; session.workJobId = undefined; }
       if (session.activeJobId === id) { session.activeJobId = undefined; session.state = 'idle'; }
-      if(deliveryProgress)retainDeliveryContext(session,deliveryProgress());
+      if(deliveryProgress)retainDeliveryContext(session,deliveryProgress(),confirmedOnly);
       else session.rotateBeforeNext = true;
       store.save(account.accountId, session);
       drainQueue(account, session, store, sender, config);

@@ -8,13 +8,14 @@ function simpleText(text: string) {
   return text.length <= 40 && phrase.test(text.replace(/[\s，。！!、,.～~？?]/gu, ''));
 }
 export function canSkipFactReview(options: CodexRunOptions, draft: CodexRunResult, inputs: string[]): boolean {
-  if (!inputs.length || !inputs.every(simpleText) || !simpleText(draft.replyText)
+  if (draft.structuredFallback || !inputs.length || !inputs.every(simpleText) || !simpleText(draft.replyText)
     || draft.error || draft.superseded || draft.replyDisposition || options.signal?.aborted
     || options.images?.length || draft.observedImages?.length || draft.recognizedMedia?.length
     || draft.toolCalls !== 0 || draft.commands.length || draft.fileChanges.length || draft.mediaCandidates?.length
     || draft.imageRequests?.length || draft.crossDeliveries?.length || draft.memoryForgotten
     || draft.recalledMemory?.length || draft.recalledRoomContext?.length || draft.fishingEvidence?.length
-    || draft.taskProgress) return false;
+    || draft.taskProgress||options.turnFacts?.dialogue?.images.some(i=>i.stage!=='sent'&&i.stage!=='cancelled')
+    || (options.requestTurn?.scope.evidence&&options.referencedContext)) return false;
   const update = draft.characterUpdate;
   if (!update) return true;
   // Empty arrays are harmless; all actual state/relationship/media changes keep M2.

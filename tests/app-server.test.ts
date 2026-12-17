@@ -584,3 +584,34 @@ test('idle compaction adds no user turn and new input can interrupt its exact tu
   assert.match(r.error!, /任务已停止/);
   assert.equal(compacted, 1); assert.equal(started, 0);
 });
+
+test('missing relay returns a controlled failure without crashing or starting a turn', async () => {
+  const result = await runAppServerCodex({
+    profile: 'consolidation', ephemeral: true, cwd: tmpdir(), mode: 'plan', prompt: 'test', timeoutMs: 2000,
+  }, join(tmpdir(), randomUUID(), 'absent.sock'));
+  assert.match(result.error ?? '', /本地运行时连接失败.*ENOENT/);
+  assert.equal(result.replyText, '');
+  assert.equal(result.threadId, undefined);
+});
+
+test('a missing completion requires exact relay confirmation, never another turn', {timeout:11000},async t=>{
+  let starts=0,checks=0;
+  const path=await fixture(t,(value,send)=>{
+    if(value.method==='initialize')response(send,value,{});
+    if(value.method==='thread/start')response(send,value,{thread:{id:'offline',ephemeral:false}});
+    if(value.method==='turn/start'){
+      starts++;
+      response(send,value,{turn:{id:'only'}});
+      notification(send,'item/completed',{threadId:'offline',turnId:'only',
+        item:{id:'m',type:'agentMessage',phase:'final_answer',text:'checked'}});
+      notification(send,'turn/completed',{threadId:'offline',turn:{id:'other',status:'completed'}});
+    }
+    if(value.method==='wechat/confirmFinal'){
+      checks++;
+      assert.deepEqual(value.params,{threadId:'offline',turnId:'only',itemId:'m',text:'checked'});
+      response(send,value,{confirmed:true});
+    }
+  });
+  const r=await runAppServerCodex({cwd:'/tmp',profile:'companion',mode:'plan',prompt:'offline',ephemeral:false,timeoutMs:9000},path);
+  assert.equal(starts,1);assert.equal(checks,1);assert.equal(r.error,undefined);assert.equal(r.replyText,'checked');
+});

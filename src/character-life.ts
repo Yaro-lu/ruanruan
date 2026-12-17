@@ -1,3 +1,4 @@
+import {lifeAudience,visibleOrigin} from './memory-audience.js';
 import { loadCharacterBackground } from './persona.js';
 import { createCharacterMetrics } from './character-metrics.js';
 import { DatabaseSync } from 'node:sqlite';
@@ -631,7 +632,13 @@ export function createLifeStore(directory = join(DATA_DIR, 'character-life')) {
     });
   }
   function choicesCurrent(db:DatabaseSync, batch:LifeBatch, now:number) {
+    if(process.env.WCB_MEMORY_REVISIONS_FILE){
+      try {lifeAudience(batch.choices);}catch{return false;}
+    }
     return batch.choices?.every(choice => {
+      if(process.env.WCB_MEMORY_REVISIONS_FILE && choice.originScope &&
+        !db.prepare("SELECT 1 FROM intentions WHERE id=? AND scope=? AND status!='forgotten'")
+          .get(choice.originPlanId??'',choice.originScope))return false;
       if (choice.source === 'chat') return !!db.prepare(`SELECT 1 FROM intentions WHERE id=? AND status='active'
         AND until>? AND coalesce(json_extract(value,'$.revision'),0)=?`).get(choice.id,now,choice.planRevision ?? 0);
       if (choice.originPlanId) return !db.prepare("SELECT 1 FROM intentions WHERE id=? AND status='forgotten'").get(choice.originPlanId);
@@ -896,10 +903,12 @@ export function lifeOptions(batch: LifeBatch, cwd: string, personaDirectory = DA
   const runtime = lifeRuntime(personaDirectory);
   const profile = { ...runtime, generationProvider: runtime.provider };
   const background = loadCharacterBackground(personaDirectory).slice(0, 6500);
+  const audience=process.env.WCB_MEMORY_REVISIONS_FILE?lifeAudience(batch.choices):undefined;
   const scopedInput = batch.choices?.find(choice => choice.originScope);
   const scope = scopedInput?.originScope;
   const safeActivity = visibleActivity(batch.state.activity, scope);
-  const visible = (event: { originScope?:string; originPlanId?:string; forgotten?:boolean }) => !event.forgotten
+  const visible = (event: { originScope?:string; originPlanId?:string; forgotten?:boolean }) => audience?
+    visibleOrigin(event,audience):!event.forgotten
     && (!event.originScope || event.originScope === scope && event.originPlanId === scopedInput?.originPlanId);
   const safeRecent = (batch.recent as LifeEvent[]).filter(event => !event.dream && visible(event));
   if(batch.experienceVersion===3 && !batch.sleep)return {...profile,profile:'consolidation',cwd,mode:'plan',timeoutMs:LIFE_REQUEST_MS,

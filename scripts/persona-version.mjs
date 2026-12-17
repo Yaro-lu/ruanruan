@@ -1,4 +1,4 @@
-import { readFileSync, lstatSync, realpathSync, symlinkSync, renameSync, rmSync } from 'node:fs';
+import { existsSync,readFileSync, lstatSync, realpathSync, symlinkSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
@@ -9,7 +9,7 @@ function inspect(folder) {
   const metadata = JSON.parse(readFileSync(join(folder, 'VERSION.json'), 'utf8'));
   if (!/^V[1-9]\d*$/.test(metadata.edition ?? '')) throw Error('Invalid persona edition');
   const files = {};
-  for (const name of ['GENERATE.md', 'REVIEW.md']) {
+  for (const name of ['GENERATE.md', 'REVIEW.md',...(existsSync(join(folder,'PROFILE.md'))?['PROFILE.md']:[])]) {
     const value = readFileSync(join(folder, name), 'utf8');
     if (!value.trim()) throw Error(`Empty persona file: ${name}`);
     files[name] = createHash('sha256').update(value).digest('hex');

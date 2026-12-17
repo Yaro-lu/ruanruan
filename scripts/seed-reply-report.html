@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>阮阮的微信回复 · Seed 盲选</title>
+<style>
+:root{color-scheme:light;--ink:#202e36;--green:#01604a;--line:#dbe3df}
+*{box-sizing:border-box}body{margin:0;background:#f2f4ef;color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+header{position:sticky;top:0;background:#fffffff5;border-bottom:1px solid var(--line);z-index:1}
+main,nav{max-width:820px;margin:auto;padding:0 18px}nav{display:flex;align-items:center;height:66px;gap:10px}
+main{padding-block:32px 70px}progress{accent-color:var(--green);width:0;min-width:20px;flex:1}
+button{font:inherit;color:inherit;background:white;border:1px solid #cfdad4;border-radius:10px;padding:8px 13px;cursor:pointer}
+button[aria-pressed=true]{background:#ddf5e8;border-color:var(--green);box-shadow:0 0 0 1px var(--green)}
+button:disabled{opacity:1;cursor:default}button:hover{border-color:var(--green)}button:focus-visible{outline:3px solid #eaac3a}
+.primary{background:var(--green);color:white}nav button{font-size:14px}
+h1,h2,p{margin:0 0 10px}h1{font-size:clamp(23px,4vw,32px)}h2{font-size:18px}
+section,#summary:not(:empty){background:white;border:1px solid var(--line);border-radius:18px;padding:20px;margin:18px 0}
+small,.meta{color:#596c67;font-size:14px}strong{color:var(--green)}
+.chat{padding:11px 14px;border-radius:10px;background:#f4f6f4;margin-bottom:14px;white-space:pre-line}
+.chat small{display:inline-block;min-width:48px}.chat div:last-child{font-weight:600}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.pick{text-align:left;overflow-wrap:anywhere;padding:13px;align-content:start}
+.pick span{display:block;white-space:pre-wrap;margin-top:6px}.pair strong{font-size:14px}
+.pair [aria-pressed=true] strong:before{content:'✓ '}
+.extra{margin-top:10px;font-size:14px;color:#455b55}details{margin-top:12px;overflow-wrap:anywhere}
+summary{cursor:pointer;font-size:14px;color:var(--green)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f4f3;border-radius:8px;padding:12px;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-block:15px}
+th,td{padding:7px 4px;text-align:right;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}#summary{scroll-margin-top:80px}.warn{color:#aa441b}
+@media(max-width:600px){nav,main{padding-inline:10px}nav button{padding:7px 9px}.pair:not(.extra){grid-template-columns:1fr}section,#summary:not(:empty){padding:13px}.pick{padding:10px}nav{gap:6px}table{font-size:13px}}
+#tabs{display:flex;gap:7px;flex-wrap:wrap;margin:15px 0}
+#tabs button{font-size:14px;padding:6px 10px}
+#summary p{overflow-wrap:anywhere}
+</style>
+<header><nav><strong id="progress"></strong><progress></progress><button id="reset">重选</button><button class="primary" id="show">揭晓与核验</button></nav></header>
+<main>
+<small id="meta"></small>
+<h1>哪句更像阮阮会发的微信？</h1>
+<p class="meta">按语气和接话方式选。每题独立打乱，分行显示不同气泡。未匹配的素材标记由项目过滤，揭晓后可查看原文。选「差不多」表示两版都能接受。随时揭晓，查看型号、统计和原始输出。选择只保留在当前页面。</p>
+<div id="tabs"></div><div id="summary"></div><div id="list"></div><button class="primary" id="end">查看结果 ↑</button>
+</main>
+<script>
+const {panels,models,edition}=__RESULTS__;
+let {cases,names}=panels[0];
+const q=s=>document.querySelector(s);
+function tag(type,text,cls=''){
+  const el=document.createElement(type);el.className=cls;el.textContent=text;return el;
+}
+q('#meta').textContent='阮阮 '+edition+'　/　豆包 Seed　/　低档思考　·　'+cases.length+' 组';
+const votesByPanel=panels.map(p=>p.cases.map(()=>null));
+let votes=votesByPanel[0];
+const cards=[];
+let reveal=false;
+function diagnostics(r){
+  const el=tag('details','');
+  const info=r.issues.length?r.issues.join('、'):'结构通过';
+  el.append(tag('summary',names[r.j]+'　'+info+'　·　原始输出',r.issues.length?'warn':''));
+  el.append(tag('p','接口 '+r.status+'　思考档 '+(r.effort??'无回显')+'　推理用量 '+(r.reasoningTokens??'未知')+' tokens','meta'));
+  if(r.count)el.append(tag('p','有效问题编号 '+r.answers.length+' / '+r.count+'。编号为可选项。','meta'));
+  el.append(tag('pre',r.wire??r.raw));
+  if(r.wire!==undefined&&r.raw)el.append(tag('small','程序转换后的接续协议'),tag('pre',r.raw));
+  return el;
+}
+function render(){
+cards.length=0;q('#list').replaceChildren();
+cases.forEach((c,i)=>{
+  const box=tag('section','');
+  box.append(tag('h2',String(i+1).padStart(2,'0')+'　'+c.title),tag('small',c.group?'群聊':'私聊'));
+  const chat=tag('div','','chat');
+  for(const [who,line] of [...c.history,[c.group?'阿齐':'朋友',c.text]]){
+    const row=tag('div','');row.append(tag('small',who),tag('span',line));chat.append(row);
+  }
+  const pair=tag('div','','pair'),extra=tag('div','','pair extra'),info=tag('div','');
+  const buttons=['甲','乙','差不多','都不像'].map((label,k)=>{
+    const b=tag('button','',k<2?'pick':'');b.append(tag('strong',label));
+    if(k<2){
+      const r=c.pair[k];
+      for(const s of r.messages.length?r.messages:[r.rejection?'（输出被拦截）':r.quiet?'（旁听）':'（没有可见正文）'])b.append(tag('span',s));
+      info.append(diagnostics(r));
+    }
+    b.onclick=()=>{votes[i]=votes[i]===k?null:k;update()};
+    (k<2?pair:extra).append(b);return b;
+  });
+  box.append(chat,pair,extra,info);q('#list').append(box);cards.push({buttons,info});
+});
+}
+function showResults(){
+  const block=q('#summary');block.replaceChildren();if(!reveal)return;
+  const scores=[0,0,0,0];
+  votes.forEach((v,i)=>{if(v!==null)scores[v<2?cases[i].pair[v].j:v]++});
+  block.append(tag('h2','你的选择'),tag('p',[...names,'差不多','都不像'].map((s,k)=>s+' '+scores[k]).join('　')));
+  const rows=names.map((_,j)=>cases.map(c=>({...c.pair.find(r=>r.j===j),ambient:c.group&&!c.direct})));
+  const count=pred=>rs=>rs.filter(pred).length+' / '+rs.length;
+  const verdict=[
+    ['完成且回显 low',count(r=>r.status==='completed'&&r.effort==='low')],
+    ...(rows.some(rs=>rs.some(r=>r.wire!==undefined))?[
+      ['模型原始 Schema 合格',rs=>rs[0].wire===undefined?'—':count(r=>r.schemaOK)(rs)],
+      ['输出截断或未完成',count(r=>r.status!=='completed')],
+    ]:[['状态段原始格式',count(r=>!r.issues.includes('状态段格式'))]]),
+    ['项目解析到状态对象',count(r=>r.parsed)],
+    ['结构与字段校验',count(r=>!r.issues.length&&r.status==='completed')],
+    ['应旁听时有效静默',rs=>count(r=>r.quiet&&!r.issues.length)(rs.filter(r=>r.ambient))],
+    ['其他场景有正文',rs=>count(r=>r.messages.length>0)(rs.filter(r=>!r.ambient))],
+    ['有效编号 / 分配编号',rs=>rs.reduce((n,r)=>n+r.answers.length,0)+' / '+rs.reduce((n,r)=>n+r.count,0)],
+  ];
+  const t=tag('table','');
+  const add=(type,cols)=>{const tr=tag('tr','');cols.forEach(s=>tr.append(tag(type,s)));t.append(tr)};
+  add('th',['项目核验',...names]);
+  for(const [label,score] of verdict)add('td',[label,...rows.map(score)]);
+  block.append(t,tag('p','结构核验覆盖 JSON、静默与正文、引文和模拟回执。结构化模式由程序根据气泡序号绑定引文和生成状态标记。空对象允许通过；问题编号为可选项，单独统计。此处不评判内容是否属实，也未运行线上审稿或发送。','meta'));
+  block.append(tag('p',models.join('　'),'meta'));
+}
+function update(){
+  const n=votes.filter(v=>v!==null).length;
+  q('progress').max=cases.length;q('progress').value=n;q('#progress').textContent=n+' / '+cases.length;
+  q('#show').textContent=reveal?'返回盲选':'揭晓与核验';
+  cards.forEach(({buttons,info},i)=>{
+    info.hidden=!reveal;
+    buttons.forEach((b,k)=>{
+      b.setAttribute('aria-pressed',String(votes[i]===k));b.disabled=reveal;
+      if(k<2)b.firstChild.textContent='甲乙'[k]+(reveal?' · '+names[cases[i].pair[k].j]:'');
+    });
+  });
+  showResults();
+}
+function toggleReveal(state){
+  reveal=state;update();
+  if(reveal)q('#summary').scrollIntoView();
+}
+q('#show').onclick=()=>toggleReveal(!reveal);
+q('#end').onclick=()=>toggleReveal(true);
+q('#reset').onclick=()=>{votes.fill(null);toggleReveal(false);scrollTo(0,0)};
+function switchPanel(i){
+  ({cases,names}=panels[i]);votes=votesByPanel[i];reveal=false;
+  Array.from(q('#tabs').children).forEach((button,j)=>button.setAttribute('aria-pressed',String(i===j)));
+  render();update();
+}
+if(panels.length>1){
+  panels.forEach((p,i)=>{
+    const b=tag('button',p.label);b.onclick=()=>switchPanel(i);q('#tabs').append(b);
+  });
+  q('#tabs').after(tag('p','每组单独计票。前后对照使用两轮同题首答，生成时间和采样不同。输出被拦截的题可跳过。','meta'));
+}
+switchPanel(0);
+</script>
+</html>

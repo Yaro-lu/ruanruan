@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -458,4 +459,48 @@ test('once authorized, a new message cannot turn a proven proactive send into re
   const ready=await until(()=>f.store.getDelivery(claim.id),d=>d.status==='ready');cancelled=true;
   f.store.receipt({id:ready.id,leaseId:ready.leaseId!,status:'sent',uiLabel:'唯一备注',screenshotPath:f.screenshotPath,observedText:'hello'});
   await result;assert.equal(f.store.deliveryByClient('authorized')?.status,'sent');assert.equal(f.store.status().sendPaused,false);
+});
+
+test('a busy inbox snapshot retries the poll without replaying a claimed message', {timeout:6500},async t=>{
+  const f=fixture(t);
+  const first=f.incoming('1');f.store.takeIncoming();
+  const next=f.incoming('2');
+  const writer=new DatabaseSync(f.store.path);
+  let attempts=0;
+  const seen:number[]=[];
+  const store={...f.store,takeIncoming(){
+    if(++attempts!==1)return f.store.takeIncoming();
+    writer.exec('PRAGMA locking_mode=EXCLUSIVE;BEGIN EXCLUSIVE');
+    try{return f.store.takeIncoming();}
+    finally{writer.close();}
+  }};
+  const monitor=createDesktopMonitor(f.config,{onSessionExpired(){},async onMessage(msg){
+    seen.push(msg.message_id!);monitor.stop();
+  }},{store,pollMs:2});
+  await monitor.run();
+  assert.equal(attempts,2);assert.deepEqual(seen,[next.seq]);assert(!seen.includes(first.seq));
+});
+
+test('inbox errors unrelated to contention surface immediately',async t=>{
+  const f=fixture(t);let calls=0;
+  const store={...f.store,takeIncoming(){calls++;throw Object.assign(Error('broken data'),{errcode:11});}};
+  const monitor=createDesktopMonitor(f.config,{onSessionExpired(){},async onMessage(){assert.fail();}},{store});
+  await assert.rejects(monitor.run(),/broken data/);assert.equal(calls,1);
+});
+
+test('failed journal attribution rolls back the message, thread visibility and search queue together',t=>{
+  const {root}=fixture(t),journal=createConversationStore('fixture','test',root);
+  assert.equal(journal.latestSequence(),0);
+  const db=new DatabaseSync(journal.path);
+  try{
+    db.exec("CREATE TRIGGER attribution_error BEFORE INSERT ON contexts BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    const msg={client_id:'synthetic',item_list:[{type:1,text_item:{text:'offline'}}]};
+    assert.throws(()=>journal.record('out',msg,123,'thread','companion'),/fixture failure/);
+    for(const table of ['messages','seen','contexts','message_search_pending'])
+      assert.equal(db.prepare('SELECT count(*) AS n FROM '+table).get()!.n,0);
+    db.exec('DROP TRIGGER attribution_error');
+    journal.record('out',msg,123,'thread','companion');
+    journal.record('out',msg,123,'thread','companion');
+    assert.equal(journal.recent(10,'companion').length,1);
+  }finally{db.close();}
 });

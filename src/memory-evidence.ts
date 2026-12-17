@@ -42,8 +42,12 @@ export function boundedRecall<T extends Record<string, any>>(material: T, limit 
 export function createRecallEvidence(scope: RecalledMemoryEvidence['scope']) {
   const records: RecalledMemoryEvidence[] = [];
   const seen = new Map<string, Record<string, unknown>>();
+  let version:string|undefined;
   return {
     records,
+    align(next:string) {
+      if(version!==next){records.length=0;seen.clear();version=next;}
+    },
     capture<T extends Record<string, any>>(query: string, material: T): T {
       const signature = createHash('sha256').update(JSON.stringify(material)).digest('hex');
       const cached = seen.get(signature);

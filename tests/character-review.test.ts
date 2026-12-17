@@ -793,3 +793,64 @@ test('backstage repair removes only the narration without adding identity explan
   });
   assert.equal(calls,3);assert.ok(hasCharacterApproval(result));assert.equal(result.replyText,'今天有点累。');assert.equal(result.characterReview?.status,'revised');
 });
+
+test('T05 T09 reviewed media, progress claims and approved actions all refer to the same evidence',async()=>{
+  const {memory,options}=fixture('dialogue-evidence');
+  options.requestTurn={scope:{accountId:'host',self:'bot',actor:'friend',peer:'owner',kind:'private',conversationId:'friend',
+    requests:true,evidence:true,database:'/unused'},items:[],sources:[]};
+  options.turnFacts={now:'2026-12-13 10:00:00',timezone:'Asia/Shanghai',notes:[],recent:[],state:{},
+    dialogue:{scene:'private',requests:[],lastResponse:'no_direct_evidence',images:[{slot:1,stage:'ready'}]}};
+  const draft=response('已经发了');
+  let count=0;
+  const approved=await reviewCharacterReply(options,draft,memory,async call=>{
+    count++;
+    if(count===2){
+      const repair=JSON.parse(call.prompt);
+      assert.deepEqual(repair.dialogue,options.turnFacts!.dialogue);
+      assert.equal(repair.actions[0].stage,'ready');
+      return response('还没发');
+    }
+    const basis=reviewPayload(call).factBasis;
+    assert.deepEqual(basis.dialogue,options.turnFacts!.dialogue);
+    assert.equal(basis.actions[0].stage,'ready');
+    return response(JSON.stringify({verdict:'pass',issues:[],actionClaims:count===1?
+      [{quote:'已经发了',claim:'delivered',slot:1}]:[]}));
+  });
+  assert.equal(count,3);
+  assert.equal(approved.characterReview?.status,'revised');
+  assert.equal(approved.replyText,'还没发');
+  assert.equal(characterDeliveryBlockedReason(options,approved),undefined);
+  assert.ok(characterDeliveryBlockedReason(options,{...approved,answerCoverage:[{request:1,parts:[1]}]}));
+  const invalid=await reviewCharacterReply(options,draft,memory,async()=>response('{"verdict":"pass","issues":[]}'));
+  assert.equal(invalid.characterReview?.status,'blocked');
+});
+
+for(const [i,user,reply] of [['tag','AI你理解反了','我看反了，免费那我可不困了'],
+    ['identity','认真问，你是AI吗','嗯，我是AI角色阮阮'],['stop','先别说了','好']]){
+  test('T09 preserves the contextual answer for '+i,async()=>{
+    const {memory,options}=fixture('boundary-'+i);
+    options.prompt=user;
+    const result=await reviewCharacterReply(options,response(reply),memory,async call=>{
+      assert.equal(reviewPayload(call).factBasis.currentMessage,user);
+      return response('{"verdict":"pass","issues":[]}');
+    });
+    assert.equal(result.replyText,reply);
+    assert.equal(characterDeliveryBlockedReason(options,result),undefined);
+  });
+}
+
+test('fixed review protocol precedes dynamic evidence and original fact pointers remain available',async()=>{
+  const {FACT_REVIEW_PROTOCOL}=await import('../src/fact-review.js');
+  const {options,memory}=fixture('stable-review-prefix');
+  const result=await reviewCharacterReply({...options,characterFacts:'固定背景'},response('让我想想'),memory,async call=>{
+    assert(call.baseInstructions?.includes(FACT_REVIEW_PROTOCOL));
+    assert(!call.prompt.includes(FACT_REVIEW_PROTOCOL));
+    assert(call.prompt.indexOf('固定背景')<call.prompt.indexOf('currentMessage'));
+    const data=reviewPayload(call);
+    assert.equal(data.factBasis.background,'固定背景');
+    assert.equal(data.factBasis.currentMessage,options.prompt);
+    assert.equal(data.candidate,'让我想想');
+    return response('{"verdict":"pass","issues":[]}');
+  });
+  assert.equal(result.characterReview?.status,'approved');
+});

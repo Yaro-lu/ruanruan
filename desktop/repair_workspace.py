@@ -81,6 +81,9 @@ def _inventory(root):
 def _editable(relative):
     path = Path(relative)
     if relative in PROTECTED | HOST_TESTS or path.name == 'AGENTS.md' or any(_ignored(part) for part in path.parts): return False
+    if relative.startswith('src/group-gateway/'): return False
+    if relative.startswith('personas/ruanruan/prompt-bundle/') or relative in (
+            'personas/ruanruan/GENERATE.md', 'personas/ruanruan/REVIEW.md'): return False
     if path.parts[0] == 'src': return path.suffix in ('.ts', '.json')
     if path.parts[0] == 'tests': return path.suffix in ('.ts', '.py', '.json', '.txt', '.md', '.png')
     if path.parts[0] in ('personas', 'docs'): return path.suffix in ('.md', '.txt', '.json')
@@ -104,8 +107,25 @@ def create_workspace(incident_dir, *, project=PROJECT, data=DATA):
             shutil.copytree(item, workspace / item.name, ignore=ignore)
         elif item.is_file() and (item.name in CONTEXT or item.suffix == '.md'):
             shutil.copy2(item, workspace / item.name)
+    # The installed prompt-bundle is an atomic version selector. Resolve
+    # only this known internal link and copy from the isolated snapshot.
+    # Never follow arbitrary symlinks into credentials or production data.
+    persona = Path('personas/ruanruan')
+    selector = project / persona / 'prompt-bundle'
+    if selector.is_symlink():
+        version = Path(os.readlink(selector))
+        if not re.fullmatch(r'versions/V[1-9]\d*', str(version)):
+            raise RuntimeError('Invalid internal prompt version')
+        source = workspace / persona / version
+        bundle = workspace / persona / 'prompt-bundle'
+        bundle.mkdir()
+        for name in ('VERSION.json', 'GENERATE.md', 'REVIEW.md', 'PROFILE.md'):
+            if name=='PROFILE.md' and not (source / name).is_file():continue
+            shutil.copy2(source / name, bundle / name)
+            if name.endswith('.md') and (project / persona / name).is_symlink():
+                shutil.copy2(source / name, workspace / persona / name)
     modules = project / 'node_modules'
-    if modules.exists(): (workspace / 'node_modules').symlink_to(modules, target_is_directory=True)
+    if modules.exists(): (workspace / 'node_modules').symlink_to(modules.resolve(), target_is_directory=True)
     value = _json(incident / 'incident.json', {})
     if value.get('evidence'):
         # Copy only this incident's captured evidence, never grant access to

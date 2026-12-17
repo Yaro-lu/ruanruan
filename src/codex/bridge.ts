@@ -20,6 +20,11 @@ export interface CodexModelTarget {
 }
 
 export interface CodexRunOptions {
+  dialogueRoute?: import('../dialogue-router.js').DialogueRoute;
+  fullConversationInput?: boolean;
+  dialogueInput?: import('../dialogue-context.js').DialogueInput;
+  requestTurn?: import('../desktop/request-ledger.js').RequestTurn;
+  requestAttempt?: string;
   modelProvider?: string;
   llmProvider?: string;
   llmFingerprint?: string;
@@ -65,10 +70,26 @@ export interface CodexRunOptions {
   onTextDelta?: (text: string) => void;
 }
 
+// Host-derived generation metadata. It does not assert any delivery.
+export interface GenerationObservation {
+  version: 1;
+  policyRevision: number;
+  attemptId: string;
+  finishedAt: number;
+  branch: 'local' | 'model' | 'unknown';
+  outcome: 'quiet' | 'superseded' | 'failed' | 'stopped' | 'draft' | 'unknown';
+  draftId?: string;
+}
+
 export interface CodexRunResult {
+  statelessDraft?: boolean;
+  structuredFallback?: 'plain';
+  answerCoverage?: unknown;
+  requestTurn?: import('../desktop/request-ledger.js').RequestTurn;
   stalled?: boolean;
   compactions?: number;
   // Host-observed dynamic tool attempts in this turn, including failed calls.
+  memoryBinding?:import('../memory-delivery.js').MemoryBinding;
   toolCalls?: number;
   replyDecision?: import('../reply-decision.js').ReplyDecisionReport;
   generationSkipped?: boolean;

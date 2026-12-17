@@ -14,7 +14,8 @@ test('reviewed quiet decision suppresses sending without a fabricated outbound m
   conversation:{accountId:'quiet',peerId:'p',messageIds:[id]}},{state:'idle',workingDirectory:root},memory,()=>{},async o=>{
    calls++;return{replyText:o.profile==='companion'?'<<<RUANRUAN_STATE>>>\n{"social":{"intent":"closing","effect":"none","mode":"quiet","userQuote":"嗯"}}':'{"verdict":"pass","issues":[]}',commands:[],fileChanges:[]};
   });
- assert.equal(calls,2);assert.equal(r.replyDisposition,'no_reply');assert.equal(r.replyText,'');assert.equal(hasCharacterApproval(r),true);
+ assert.equal(calls,1);assert.equal(r.characterReview?.model,'local-quiet-rule');
+ assert.equal(r.characterReview?.checks,0);assert.equal(r.replyDisposition,'no_reply');assert.equal(r.replyText,'');assert.equal(hasCharacterApproval(r),true);
  assert.equal(journal.recent(10,'companion').filter(x=>x.direction==='out').length,0);
  assert.equal(hasCharacterApproval({...r,characterUpdate:{social:{...r.characterUpdate!.social!,effect:'harassment'}}}),false);
 });

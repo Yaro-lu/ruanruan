@@ -4,9 +4,11 @@ import json
 import logging
 import math
 import re
+import shutil
 import sys
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -37,6 +39,61 @@ def image_filename(packed):
             if name:return name
         except Exception:continue
     return ''
+
+
+def video_base(directory, row):
+    """The local Weixin filename is not the digest of the video bytes."""
+    if len(row) <= 14 or not row[14]:
+        return None
+    try:
+        from wechat_ai_bot.weixin.parser.util.protocbuf import packed_info_data_img2_pb2
+        info = packed_info_data_img2_pb2.PackedInfoDataImg2()
+        info.ParseFromString(row[14])
+        name = info.videoInfo.filename.strip().strip('"')
+        if not re.fullmatch('[a-f0-9]{32}', name):
+            return None
+        # The private container can use UTC while the client uses local time.
+        root = Path(directory) / 'msg/video'
+        for offset in (0, 86400, -86400):
+            base = root / datetime.fromtimestamp(int(row[5])+offset).strftime('%Y-%m') / name
+            if any(base.with_name(name+suffix).is_file() for suffix in ('_thumb.jpg','.mp4','_raw.mp4','.jpg')):
+                return base
+    except Exception:
+        return None
+
+
+def stage_video(base, directory, db, xml, target):
+    root = ElementTree.fromstring(xml)
+    video = root if root.tag == 'videomsg' else root.find('videomsg')
+    if video is None:
+        return False
+    for prefix, suffix in (('', '.mp4'), ('raw', '_raw.mp4')):
+        digest = video.get(prefix+'md5', '').lower()
+        length = video.get(prefix+'length', '')
+        if not re.fullmatch('[a-f0-9]{32}', digest) or not re.fullmatch('[0-9]{1,9}', length):
+            continue
+        if not 0 < int(length) <= 50*1024*1024:
+            continue
+        path = base.with_name(base.name+suffix) if base else None
+        if not path or not path.is_file():
+            relative = db.get_video(digest)
+            path = Path(directory)/relative if relative else None
+        if not path or not path.is_file() or not path.resolve().is_relative_to(Path(directory).resolve()):
+            continue
+        if path.stat().st_size != int(length):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix('.part')
+        try:
+            shutil.copyfile(path, tmp)
+            with tmp.open('rb') as stream:
+                if tmp.stat().st_size != int(length) or hashlib.file_digest(stream, 'md5').hexdigest() != digest:
+                    continue
+            tmp.replace(target)
+            return True
+        finally:
+            tmp.unlink(missing_ok=True)
+    return False
 
 
 def mentioned_users(source, ct_flag=None):
@@ -109,6 +166,35 @@ def decode_voice(data,target):
     return duration
 
 
+def matches_native_quote(action, row):
+    # A quote is a top-level type 57 app message. Neither a pasted transcript
+    # nor a link card containing nested XML is evidence of a reply.
+    target = action.native_quote
+    if ((int(row[2]) & 0xffffffff) != 49 or str(row[1]) == target['serverId']
+            or mentioned_users(row[11], row[16])):
+        return False
+    xml = chat_message_text(row[12], row[15], chat_username=target['roomId'],
+                            sender_username=action.quote_sender)
+    try:
+        root = ElementTree.fromstring(xml)
+    except (ElementTree.ParseError, ValueError, TypeError):
+        return False
+    apps = [root] if root.tag == 'appmsg' else root.findall('appmsg') if root.tag == 'msg' else []
+    if len(apps) != 1:
+        return False
+    app = apps[0]
+    if any(len(app.findall(tag)) != 1 for tag in ('title','type','refermsg')):
+        return False
+    ref = app.find('refermsg')
+    if any(len(ref.findall(tag)) != 1 for tag in ('svrid','type','fromusr','chatusr')):
+        return False
+    return (app.findtext('type') == '57' and ref.findtext('type') in ('1','2')
+            and ref.findtext('svrid') == target['serverId']
+            and ref.findtext('fromusr') in (target['roomId'],target['actorId'])
+            and ref.findtext('chatusr') == target['actorId']
+            and (app.findtext('title') or '').replace('\r\n','\n') == action.content.replace('\r\n','\n'))
+
+
 class DesktopSendVerifier(SendVerifier):
     def _rows(self):
         rows=super()._rows()
@@ -130,6 +216,8 @@ class DesktopSendVerifier(SendVerifier):
         return matches
 
     def _content_matches(self, action, row):
+        if getattr(action,'native_quote',None):
+            return matches_native_quote(action,row)
         if action.action_type == RPAActionType.SEND_FILE and getattr(action,'delivery_kind',None)=='video' and row[2]==43:
             text=chat_message_text(row[12],row[15],chat_username=self.username,sender_username=self.sender)
             try:root=ElementTree.fromstring(text)
@@ -157,6 +245,90 @@ class DesktopSendVerifier(SendVerifier):
         return super()._matches(action, row)
 
 
+@lru_cache(maxsize=1)
+def _contact_metadata():
+    # WeChat 4 ContactInfo (extra_buffer). Only declare field 2; unknown
+    # fields, including signature and location, never leave this reader.
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+    schema = descriptor_pb2.FileDescriptorProto(name='ContactInfo.proto',syntax='proto2')
+    info = schema.message_type.add(name='ContactInfo')
+    # Repeated to reject conflicting/malformed duplicate declarations.
+    info.field.add(name='gender',number=2,type=descriptor_pb2.FieldDescriptorProto.TYPE_UINT64,
+                   label=descriptor_pb2.FieldDescriptorProto.LABEL_REPEATED)
+    pool=descriptor_pool.DescriptorPool()
+    pool.Add(schema)
+    desc=pool.FindMessageTypeByName('ContactInfo')
+    return message_factory.GetMessageClass(desc)
+
+
+def profile_markers(person):
+    sex = getattr(person,'sex',None)
+    values = {sex} if type(sex) is int else set()
+    data = getattr(person,'extra_buffer',None)
+    if isinstance(data,bytes) and 0 < len(data) <= 65536:
+        try:
+            values.update(_contact_metadata().FromString(data).gender)
+        except Exception:
+            # Optional extension: unreadable metadata must not stop routing.
+            pass
+    names={1:'男',2:'女'}
+    markers = {names[n] for n in values if n in names}
+    label = re.fullmatch(r'\s*性别\s*[:：]\s*([男女])性?\s*', str(getattr(person,'description','') or ''))
+    if label:
+        markers.add(label[1])
+    return markers
+
+
+def moments_declaration(username, tid, content, now):
+    # Only the verified author's own plain caption on a recent original post.
+    # Never examine media, comments, titles, reposted text or names.
+    if not isinstance(content,(bytes,str)) or len(content)>131072:
+        return
+    try:
+        raw = content.encode() if isinstance(content,str) else content
+        if b'<!' in raw.replace(b'<![CDATA[',b'') or b'\0' in raw:
+            return
+        post = ElementTree.fromstring(raw).find('./TimelineObject')
+        if (post is None or post.findtext('username')!=username
+            or post.findtext('id')!=str(int(tid) % (1<<64))
+            or post.findtext('ContentObject/type') not in ('1','2','15')
+            or post.findtext('private')!='0'
+            or any(post.findtext(k) for k in ('sourceUserName','publicUserName','sourceNickName','ContentObject/contentUrl'))):
+            return
+        created=int(post.findtext('createTime') or 0)
+        if not now-180*86400 <= created <= now:
+            return
+        text=(post.findtext('contentDesc') or '').strip()
+    except (ElementTree.ParseError,ValueError,TypeError,LookupError):
+        return
+    if not text or len(text)>120 or re.search(r'[?？“”「」"‘’\n]|假如|如果|要是|开玩笑|转发|文案|假装|才怪|不是|假的|段子|据说',text):
+        return
+    direct=re.fullmatch(r'(?:本人(?:是)?|我是(?:个|一个)?|(?:我的)?性别[：: ]+)([男女])(?:的|生|孩|孩子|性|人)?[啊呀啦哦!！。~～ ]*',text)
+    if direct:
+        return direct[1], True, created
+    statement=re.match(r'^(?:作为(?:一个|一名|个)?|我是(?:一个|个)?|本人是)([男女])(?:生|孩子|性|人)[，,。 ]+',text)
+    if statement and len(re.findall(r'[男女]',text))==1:
+        return statement[1], False, created
+
+
+def moments_gender(db, username):
+    try:
+        path=db._db('sns/sns.db')
+        if not path:
+            return
+        rows=db.execute_query(path,'SELECT tid,content FROM SnsTimeLine WHERE user_name=? '
+                              'AND length(content)<=131072 ORDER BY rowid DESC LIMIT 20',(username,))
+        now=time.time()
+        signals=[signal for tid,content in rows if (signal:=moments_declaration(username,tid,content,now))]
+        if len({gender for gender,_,_ in signals})!=1:
+            return
+        if any(explicit for _,explicit,_ in signals) or len({(at+28800)//86400 for _,_,at in signals})>=2:
+            return signals[0][0]
+    except Exception:
+        # Optional local cache; absence or read failure must not block inbox polling.
+        return
+
+
 class Reader:
     def __init__(self):
         self.db = None
@@ -168,6 +340,7 @@ class Reader:
         self._route_signature = None
         self._routes_by_username = {}
         self._roster_observed_at = 0
+        self._moments_defaults = {}
         self.pause_groups = False
         self.groups_since = 0
         self.continuous_rooms = set()
@@ -181,6 +354,7 @@ class Reader:
             raise ValueError('Invalid account directory')
         account = account_dir.rpartition('_')[0]
         self.settings = settings
+        self._moments_defaults.clear()
         self.db = LinuxDatabaseService(UserInfo(account=account), active_account=account)
         self.db.setup()
         if not self.db.is_available:
@@ -283,17 +457,30 @@ class Reader:
                     'rosterComplete':bool(room) and len(members)==len(room.parsed_member_list),
                     'identityNote':'Verified public room; participants are separate identities'}
         actor=actor or chat
+        profile=self.contact_profile(actor)
+        if (actor.username==chat.username and not profile.get('gender') and not profile_markers(actor)
+                and getattr(actor,'flag',0)&1 and self.db):
+            # Only on initial route construction, not on each message or poll.
+            if actor.username not in self._moments_defaults:
+                self._moments_defaults[actor.username]=moments_gender(self.db,actor.username)
+            value=self._moments_defaults[actor.username]
+            if value:
+                profile.update(gender=value,genderSource='moments')
         identity=json.dumps([chat.username,actor.username],separators=(',',':'))
         peer=self.settings['ownerPeerId'] if actor.username==self.owner.username else 'p-'+hashlib.sha256(identity.encode()).hexdigest()[:24]
         return {'peerId':peer,'uiLabel':chat.display_name,'username':chat.username,
-                'actorUsername':actor.username,'actorName':actor.display_name,'kind':'private','profile':self.contact_profile(actor),
+                'actorUsername':actor.username,'actorName':actor.display_name,'kind':'private','profile':profile,
                 'identityNote':'Local read-only address book identity; chat only'}
 
     @staticmethod
     def contact_profile(person):
-        return {key:getattr(person,field,'') for key,field in
+        result = {key:getattr(person,field,'') for key,field in
                 [('wechatId','alias'),('nickname','nick_name'),('roomNickname','room_remark'),('remark','remark')]
                 if getattr(person,field,'')}
+        markers=profile_markers(person)
+        if len(markers)==1:
+            result['gender']=next(iter(markers))
+        return result
 
     def refresh_routes(self, force=False):
         if force:self.db.refresh_contact_metadata(force=True)
@@ -310,7 +497,7 @@ class Reader:
         # Contact reloads replace objects even when nothing changed. Compare
         # only route/profile inputs, including raw room membership/nickname data.
         fields = ('username', 'alias', 'nick_name', 'room_remark', 'remark',
-                  'display_name', 'is_chatroom', 'delete_flag', 'verify_flag', 'flag')
+                  'display_name', 'is_chatroom', 'delete_flag', 'verify_flag', 'flag', 'description', 'sex', 'extra_buffer')
         signature = (tuple(sorted(tuple(getattr(c, field, '') for field in fields) for c in contacts)),
                      tuple(sorted((name, bytes(room.ext_buffer or b''))
                                   for name, room in self.db._chat_rooms.items())))
@@ -439,7 +626,9 @@ class Reader:
                     event.get('media',{}).get(field) for field in ('localPath','url','transcript')):
                 # Audio/video files may arrive after their database row too.
                 # Keep the same bounded retry queue until actual bytes exist.
-                event.setdefault('media',self.pending_content(row,proof,kind))
+                if not event.get('media'):
+                    try:event['media']=self.pending_content(row,proof,kind)
+                    except OSError:event['media']={'kind':kind,'status':'pending'}
                 event.setdefault('unavailable','Actual media is pending')
         if not decode_media and self.has_pending_media(event):
             self.pending_media.setdefault(event['sourceMessageId'],
@@ -459,7 +648,22 @@ class Reader:
 
     def pending_content(self,row,proof,kind):
         identity=source_id(self.settings['accountDirectory'],proof['conversationUsername'],proof['shard'],row[0])
-        return {'kind':kind,'key':hashlib.sha256(identity.encode()).hexdigest(),'sourceId':identity,'status':'pending'}
+        media={'kind':kind,'key':hashlib.sha256(identity.encode()).hexdigest(),'sourceId':identity,'status':'pending'}
+        if kind=='video' and len(row)>14:
+            base=video_base(self.db.user_info.data_dir,row)
+            if base:
+                for cover in (base.with_name(base.name+'_thumb.jpg'),base.with_suffix('.jpg')):
+                    if not cover.is_file() or not 0 < cover.stat().st_size <= 2*1024*1024:
+                        continue
+                    target=Path('/exchange/incoming')/(media['key']+'-cover.jpg')
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    if not target.exists() or target.stat().st_size!=cover.stat().st_size:
+                        tmp=target.with_suffix('.part')
+                        shutil.copyfile(cover,tmp)
+                        tmp.replace(target)
+                    media.update(quality='thumbnail',localPath=str(target))
+                    break
+        return media
 
     @staticmethod
     def has_pending_media(event):
@@ -533,8 +737,11 @@ class Reader:
             logging.warning('Media retry pending: %s',type(exc).__name__)
             updated=None;complete=False
         pending['attempts']+=1
-        if complete or pending['attempts']>=6:
+        video = updated and updated.get('kind')=='video'
+        if complete or pending['attempts'] >= (12 if video else 6):
             self.pending_media.pop(source,None)
+        elif video:
+            pending['next']=time.monotonic()+(1 if pending['attempts']<=6 else 2 if pending['attempts']<=10 else 6)
         else:pending['next']=time.monotonic()+min(60,3*2**pending['attempts'])
         return {'events':[updated] if updated else [],'cursor':self.cursor()}
 
@@ -573,17 +780,14 @@ class Reader:
     def media(self, row, proof, kind):
         if kind == 'audio':return self.audio_content(row,proof)
         if kind == 'video':
-            from xml.etree import ElementTree
-            import shutil
-            root=ElementTree.fromstring(proof['text'])
-            video=root if root.tag=='videomsg' else root.find('.//videomsg')
-            relative=self.db.get_video(video.get('md5','')) if video is not None else None
-            if relative:
-                path=Path(self.db.user_info.data_dir)/relative
-                if path.is_file():
-                    target=Path('/exchange/incoming')/(hashlib.sha256(str(path).encode()).hexdigest()+'.mp4')
-                    target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,target)
-                    return {'attachmentPath':str(target),'kind':'video'}
+            directory=self.db.user_info.data_dir
+            base=video_base(directory,row)
+            source=source_id(self.settings['accountDirectory'],proof['conversationUsername'],proof['shard'],row[0])
+            key=hashlib.sha256(source.encode()).hexdigest()
+            target=Path('/exchange/incoming')/(key+'.mp4')
+            if stage_video(base,directory,self.db,proof['text'],target):
+                return {'attachmentPath':str(target),'kind':'video','media':{
+                    'sourceId':source,'kind':'video','key':key,'quality':'original','status':'available'}}
         if kind == 'sticker':
             from xml.etree import ElementTree
             try:
@@ -664,11 +868,29 @@ class Reader:
                 'mentionMembers':[{'username':m['username'],'name':m['name'],'mentionNames':m.get('mentionNames',[])}
                     for m in route.get('members',[])] if mention else []}
 
+    def prepare_quote(self, source):
+        # Keep the same verifier, watermark and reviewed body. Re-read the
+        # original row so a recall/edit cannot authorize a new quote.
+        if (not self.verifier or self.delivery_kind != 'text' or not self.mention
+                or self.target != source['roomId'] or self.mention['username'] != source['actorId']
+                or not self.action.content or getattr(self.action,'native_quote',None)):
+            raise RuntimeError('Unexpected quote transition')
+        row = self.find_message(self.target,local_id=source['localId'],shard=source['shard'])
+        original = self.proof(row,self.target) if row else None
+        if (not original or original['serverId'] != source['serverId']
+                or original['senderUsername'] != source['actorId']
+                or original['messageType'] not in (1,2) or original['text'] != source['text']):
+            raise RuntimeError('Quoted message changed or was withdrawn')
+        self.action.native_quote = {k:source[k] for k in ('serverId','roomId','actorId')}
+        self.action.quote_sender = self.verifier.sender
+        return {'verification':self.verification_checkpoint()}
+
     def verification_checkpoint(self):
         verifier=self.verifier
         return {'version':1,'binding':self.binding(),'target':self.target,
             'sender':verifier.sender,'kind':self.delivery_kind,'text':self.action.content,
             'mention':self.mention,'mentionNames':self.action.at_user_names,
+            'nativeQuote':getattr(self.action,'native_quote',None),
             'watermarks':verifier.watermarks,'startedAt':verifier.started_at,
             'fileMd5':verifier.file_md5}
 
@@ -703,6 +925,13 @@ class Reader:
             target=target,target_username=target,content=text,at_user_name=mention['name'] if mention else None,
             at_user_username=mention['username'] if mention else None,at_user_names=names,file_path='')
         verifier=DesktopSendVerifier(self.db,timeout=0,poll_interval=.25)
+        quote=checkpoint.get('nativeQuote')
+        if quote is not None:
+            if (kind!='text' or not mention or not text or quote.get('actorId')!=mention['username']
+                    or quote.get('roomId')!=target or not re.fullmatch('[0-9]*[1-9][0-9]*',quote.get('serverId',''))):
+                raise ValueError('Invalid original quote binding')
+            self.action.native_quote=quote
+            self.action.quote_sender=sender
         verifier.sender=sender;verifier.username=target;verifier.watermarks=dict(watermarks)
         verifier.started_at=started;verifier.file_md5=file_md5
         # A later, manually sent identical message is not evidence for this
@@ -722,7 +951,12 @@ class Reader:
                 return {'pending':True,'verifyQueryMs':round((time.perf_counter()-started)*1000)}
             raise
         proof = self.proof(result['matchedRow'], self.target, sender_username=result['senderUsername'])
-        if self.mention and proof['atUsernames'] != [self.mention['username']]:
+        quote=getattr(self.action,'native_quote',None)
+        if quote:
+            if not matches_native_quote(self.action,result['matchedRow']):
+                raise RuntimeError('Unverified native quote')
+            proof['nativeQuote']=quote
+        elif self.mention and proof['atUsernames'] != [self.mention['username']]:
             raise RuntimeError('Sent reply did not @ exactly the intended group member; do not resend')
         if self.verifier.file_md5:
             proof['fileMd5'] = self.verifier.file_md5
@@ -828,6 +1062,7 @@ class Reader:
             self.refresh_routes()
             return {'routes': list(self.routes.values())}
         if method == 'prepare': return self.prepare(args['delivery'])
+        if method == 'prepare-quote': return self.prepare_quote(args['source'])
         if method == 'verify': return self.verify(**args)
         if method == 'reconcile': return self.reconcile(args['checkpoint'])
         if method == 'resolve-media': return self.resolve_media(args['source'])

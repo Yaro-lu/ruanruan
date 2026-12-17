@@ -123,3 +123,32 @@ test('named group and private character threads follow the same verified retirem
     assert.ok(f.calls.includes('thread/archive'));assert.equal(existsSync(f.candidate),false);
   }
 });
+
+test('cold inventory yields to clients and sees jobs and connections added during a sweep', async t => {
+  const f = fixture(t), path = join(f.directory, 'jobs', randomUUID());
+  retireThread(f.directory, f.id);
+  mkdirSync(path, { recursive: true });
+  f.write(join(path, 'status.json'), { state: 'completed' });
+  const connected = new Set<string>();
+  const first = f.sweep(connected);
+  setImmediate(() => connected.add(f.id));
+  await first;
+  assert.equal(f.calls.length, 0);
+  f.write(join(path, 'job.json'), { session: { threadId: f.id } });
+  f.write(join(path, 'status.json'), { state: 'running' });
+  await f.sweep();
+  assert.equal(f.calls.length, 0, 'changed terminal status must be rechecked');
+  f.write(join(path, 'status.json'), { state: 'completed' });
+  await archiveRetiredThreads(f.directory, async (method, params) => {
+    if (method === 'thread/list' && params.archived) {
+      const added = join(f.directory, 'jobs', randomUUID());
+      mkdirSync(added);
+      f.write(join(added, 'status.json'), { state: 'pending' });
+      f.write(join(added, 'job.json'), { session: { threadId: f.id } });
+    }
+    return f.rpc(method, params);
+  }, undefined, Date.now() + 61000);
+  assert.ok(f.calls.includes('thread/read'));
+  assert.ok(!f.calls.includes('thread/archive'));
+  assert.ok(existsSync(f.candidate));
+});

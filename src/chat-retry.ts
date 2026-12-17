@@ -1,3 +1,9 @@
+import {pinDialogueRoute,selectDialogueAdapter} from './dialogue-router.js';
+import {runDialogueDraft} from './dialogue-draft.js';
+import {generateStructured,structuredEnabled,structuredInstructions} from './structured-turn.js';
+import {currentMemory,type MemoryBinding} from './memory-delivery.js';
+import {linkedContext} from './topic.js';
+import {beginRequests,markTurn} from './desktop/request-ledger.js';
 import { runWithMemory, type createMemoryStore } from './memory.js';
 import { runCodex, type CodexRunOptions, type CodexRunResult } from './codex/bridge.js';
 import { withChatLlm } from './llm.js';
@@ -58,7 +64,7 @@ async function runConversationTurnWithinBudget(options: CodexRunOptions, session
   decide: ReplyDecisionRunner): Promise<CodexRunResult> {
   if (options.profile === 'companion') {
     options = withFishingRoom(options);
-    options = withChatLlm({ ...options, threadConfig: { ...CHARACTER_CONFIG, ...options.threadConfig, personality: 'none' } });
+    options = pinDialogueRoute(withChatLlm({ ...options, threadConfig: { ...CHARACTER_CONFIG, ...options.threadConfig, personality: 'none' } }));
     const c = options.conversation;
     const social = c && options.personaContext ? memory.socialSnapshot(c.peerId).relationship : undefined;
     if (social && social.pausedUntil > Date.now() && !options.signal?.aborted) {
@@ -98,6 +104,13 @@ async function runConversationTurnWithinBudget(options: CodexRunOptions, session
       };
       // The gate does not enter the conversation thread or modify its state.
       // Only an affirmative decision can reach memory retrieval and generation.
+      if(decision.link&&options.requestTurn?.scope.topic){
+        const linked=linkedContext(options,rows,decision.at,decision.link);
+        options={...options,referencedContext:[options.referencedContext,linked].filter(Boolean).join('\n')};
+      }
+      if(options.requestTurn&&decision.shouldReply&&options.requestTurn.scope.kind==='group'&&c?.messageIds) {
+        options={...options,requestTurn:beginRequests(options.requestTurn.scope,c.messageIds,true)};
+      }
       const result = await runReviewedTurn(options, session, memory, persist, runner);
       return {...result, replyDecision: decision,
         timing: {...result.timing, elapsedMs: (result.timing?.elapsedMs ?? 0) + decision.elapsedMs}};
@@ -110,12 +123,35 @@ async function runReviewedTurn(options: CodexRunOptions, session: Session,
   memory: ReturnType<typeof createMemoryStore>, persist: () => void, runner: typeof runCodex): Promise<CodexRunResult> {
   if (options.profile === 'companion' && !options.signal?.aborted)
     options.onEvent?.({type: 'chat.generation', phase: 'started'});
+  if(options.requestTurn&&options.requestAttempt)markTurn(options.requestTurn,options.requestAttempt,'read');
   let actorContext: string | undefined;
   let actorFacts: CodexRunOptions['turnFacts'];
-  const result = await generateConversationTurn(options, session, memory, persist, async call => {
-    if (call.profile === 'companion') { actorContext = call.prompt; actorFacts = call.turnFacts; }
+  let binding:MemoryBinding|undefined,complete:MemoryBinding|undefined;
+  const structured = structuredEnabled(options);
+  const adapter = structured ? selectDialogueAdapter(options) : undefined;
+  const generation = structured ? {...options, fullConversationInput:!!adapter, developerInstructions:structuredInstructions(options.developerInstructions??'')} : options;
+  const result = await generateConversationTurn(generation, session, memory, persist, async call => {
+    if (call.profile === 'companion') { actorContext = call.prompt; actorFacts = call.turnFacts;
+      if(memory.view) {
+        binding=memory.deliveryEvidence(actorFacts);
+        complete=memory.deliveryEvidence(actorFacts,true);
+      }
+    }
+    if (structured) {
+      const c=call.conversation!;
+      return generateStructured(call,adapter ? req=>runDialogueDraft(req,adapter,runner) : runner,ids=>createConversationStore(c.accountId,c.peerId).byIds(ids)
+        .filter(row=>row.direction==='in'&&row.profile==='companion').map(row=>row.text));
+    }
     return runner(call);
   });
+  if(result.toolCalls||result.memoryForgotten)binding=complete;
+  const invalid=()=>!!binding && !currentMemory(binding);
+  const discard=():CodexRunResult=>{
+    session.rotateBeforeNext=true;
+    persist();
+    return {superseded:true,commands:[],fileChanges:[],replyText:'',requestTurn:options.requestTurn};
+  };
+  if(invalid())return discard();
   if (options.profile === 'companion' && !result.error && !options.signal?.aborted
     && result.characterUpdate?.social?.mode !== 'quiet'
     && options.isSuperseded?.(result.acceptedInputIds ?? [])) {
@@ -130,6 +166,12 @@ async function runReviewedTurn(options: CodexRunOptions, session: Session,
   const checked = await reviewCharacterReply({ ...options,
     turnFacts: result.memoryForgotten ? undefined : actorFacts,
     turnContext: result.memoryForgotten ? undefined : actorContext }, result, memory, runner);
+  if(options.requestTurn) {
+    checked.requestTurn=binding?{...options.requestTurn,memory:binding}:options.requestTurn;
+    if(checked.replyText!==result.replyText||checked.error||checked.superseded)delete checked.answerCoverage;
+  }
+  if(invalid())return discard();
+  if(binding)checked.memoryBinding=binding;
   if(checked.superseded) {
     if(!retainSupersededContext(session,checked))session.rotateBeforeNext=true;
     persist();return checked;

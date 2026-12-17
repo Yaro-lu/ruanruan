@@ -29,9 +29,13 @@ from wechat_gui import DesktopCommandError, native_window_states
 from security_notify import detect_notice, notify_control, channel_label
 from model_recovery import ModelRecovery
 from deployment_hold import deployment_held
+import native_quote
 from sleep_policy import sleep_status
 from transport_recovery import TransportHealth, RecoveryBackoff, durable_json
 from repair_queue import enqueue_repair, cancel_repair
+from video_download import VideoDownloads, click_download
+
+VIDEO_DOWNLOADS = VideoDownloads()
 
 SETTINGS = DATA/'database.json'
 STATE = DATA/'database-state'
@@ -97,7 +101,7 @@ def model_view(settings,error,current=None,header_only=False):
     regions=[] if header_only else [{'id':'send_button','x':x+w-105,'y':y+h-60,'width':95,'height':50}]
     result=ask_recovery('inspect',error,geometry,screen,regions)
     if not result or result.get('screen')!='chat' or result.get('decision')=='stop':return None
-    matched=result.get('targetMatches') and normalize_label(result.get('observedText',''),settings.get('kind')=='group')==normalize_label(settings['uiLabel'])
+    matched=result.get('targetMatches') and conversation_label_matches(result.get('observedText',''),settings)
     point=result.get('point');buttons=[]
     if point and point['regionId']=='send_button':buttons=[(point['x'],point['y'])]
     return {'screen':screen,'geometry':geometry,'ownerVisible':bool(matched),'sendButtons':buttons,
@@ -196,7 +200,7 @@ class PrivateReader:
         atexit.register(self.close)
 
     def call(self, method, args=None, timeout=30):
-        priority=0 if method in ('prepare','verify','reconcile') else 2 if method in ('resolve-media','poll-media') else 1
+        priority=0 if method in ('prepare','prepare-quote','verify','reconcile') else 2 if method in ('resolve-media','poll-media') else 1
         queued=time.monotonic()
         with self.queue.acquire(priority,timeout):
             started=time.monotonic();remaining=timeout-(started-queued)
@@ -323,29 +327,81 @@ def normalize_label(value, group=False):
     return re.sub(r'[（(]\d+[）)]$', '', label) if group else label
 
 
-def conversation_label_matches(text, settings, *, search=False):
-    group = settings.get('kind') == 'group'
+# Never use a visual key as an address. Only fold presentation differences,
+# not arbitrary punctuation, letter width, accent marks, case or similar glyphs.
+_WIDTH = {n: n-0xfee0 for n in range(0xff01, 0xff5f)
+          if unicodedata.category(chr(n)).startswith('P')}
+
+
+def _visual_parts(value):
+    plain, symbols = [], []
+    for ch in unicodedata.normalize('NFC', value).translate(_WIDTH):
+        if ch in '\ufe0e\ufe0f\u200b\u200c\u200d\u2060\ufeff':
+            continue
+        if unicodedata.category(ch) == 'So' or '\U0001f3fb' <= ch <= '\U0001f3ff':
+            symbols.append((len(plain), ch))
+        else:
+            plain.append(ch)
+    return ''.join(plain), symbols
+
+
+def conversation_label_matches(text, settings, *, search=False, contacts=None):
+    kind, user = settings.get('kind'), settings.get('username')
+    group = kind == 'group'
     actual = normalize_label(text, group)
     expected = normalize_label(settings['uiLabel'], group)
-    if actual == expected:return True
-    if not group or not settings.get('username'):return False
-    truncated = re.fullmatch(r'(.+?)(?:…+|\.{3})', actual) if search else None
-    # OCR can vary full-/half-width parentheses or omit emoji in a title,
-    # and search rows can visibly end in an ellipsis. Keep these aliases in
-    # the unique-room path; do not turn them into unchecked exact matches.
-    # Keep the full title check after opening the search result.
-    def key(value):
-        return ''.join(c for c in value.translate(str.maketrans('（）', '()'))
-                       if unicodedata.category(c) not in ('So', 'Cf', 'Mn'))
-    observed = key(truncated.group(1) if truncated else actual)
-    if not observed:return False
-    contacts = json.loads(BRIDGE_CONFIG.read_text())['contacts']
-    owners = {c['username'] for c in contacts if c.get('kind') == 'group' and c.get('username')
-              and (key(normalize_label(c['uiLabel'], True)).startswith(observed) if truncated
-                   else key(normalize_label(c['uiLabel'], True)) == observed)}
-    target = key(expected)
-    matches = target.startswith(observed) if truncated else target == observed
-    return matches and owners == {settings['username']}
+    if not actual or not expected:
+        return False
+    if not user or kind not in ('group', 'private'):
+        return actual == expected
+    truncated = re.fullmatch(r'(.+?)(?:…+|\.{3})', actual) if search and actual != expected else None
+    observed, visible = _visual_parts(truncated.group(1) if truncated else actual)
+    target, symbols = _visual_parts(expected)
+    if actual != expected:
+        if not (target.startswith(observed) if truncated else target == observed):
+            return False
+        # Omitted decoration is possible. A different visible emoji, or one
+        # in another position, is evidence against the match.
+        remaining = iter(symbols)
+        if any(part not in remaining for part in visible):
+            return False
+        if sum(ch.isalnum() for ch in observed) < 2:
+            return False
+    if contacts is None:
+        contacts = json.loads(BRIDGE_CONFIG.read_text())['contacts']
+    # Include both kinds, even for exact-looking OCR: a plain name may also
+    # be the rendering of another contact whose emoji disappeared.
+    owners = set()
+    registered = False
+    for c in contacts:
+        label = normalize_label(c.get('uiLabel', ''), c.get('kind') == 'group')
+        key, _ = _visual_parts(label)
+        if not (key.startswith(observed) if truncated else key == observed):
+            continue
+        owners.add((c.get('kind'), c.get('username')))
+        if (c.get('kind'), c.get('username')) == (kind, user) and label == expected:
+            registered = True
+    if owners - {(kind, user)}:
+        return False
+    return registered or (not owners and actual == expected)
+
+
+def identity_changed(previous, contact):
+    if previous is None or contact.get('kind')!='group':
+        return previous!=contact
+    # Group gender is consumed only when the member speaks. Persist the fresh
+    # metadata, but don't synchronously rewrite every alias in a large room.
+    def room_fields(c):
+        return {k:v for k,v in c.items() if k not in ('rosterObservedAt','rosterComplete','members')}
+    if room_fields(previous)!=room_fields(contact):
+        return True
+    before,after=previous.get('members',[]),contact.get('members',[])
+    if len(before)!=len(after):
+        return True
+    def member_fields(m):
+        return {**m,'profile':{k:v for k,v in (m.get('profile') or {}).items()
+                              if k not in ('gender','genderSource')}}
+    return any(a!=b and member_fields(a)!=member_fields(b) for a,b in zip(before,after))
 
 
 def register_routes(routes):
@@ -355,9 +411,8 @@ def register_routes(routes):
     for route in routes:contacts[route['peerId']]=route
     updated={**bridge,'multiUser':True,'contacts':list(contacts.values())}
     if updated!=bridge:
-        identity_fields=lambda value:[{k:v for k,v in contact.items() if k not in ('rosterObservedAt','rosterComplete')} for contact in value['contacts']]
-        previous={c['peerId']:c for c in identity_fields(bridge)}
-        changed_peers=[c['peerId'] for c in identity_fields(updated) if previous.get(c['peerId'])!=c]
+        previous={c['peerId']:c for c in bridge['contacts']}
+        changed_peers=[c['peerId'] for c in routes if identity_changed(previous.get(c['peerId']),c)]
         save_json(BRIDGE_CONFIG,updated)
         if changed_peers:bridge_call('sync-identities',{'peerIds':changed_peers})
 
@@ -450,10 +505,21 @@ def view(reader, settings, full=False, header_only=False):
     header=[];buttons=[]
     for item in items:
         box=item['box'];cx=sum(p[0] for p in box)/4;cy=sum(p[1] for p in box)/4
-        if x+300<=cx<x+w-115 and y+30<=cy<y+80:header.append(item['text'])
+        if x+300<=cx<x+w-115 and y+30<=cy<y+80:header.append(item)
         if normalize_label(item['text']).casefold() in ('发送','send') and item['score']>=.8:buttons.append((round(cx),round(cy)))
-    return {'screen':screen,'geometry':geometry,
-            'ownerVisible':conversation_label_matches(''.join(header),settings),
+    # The call icon at the right edge of the strip may read as a stray
+    # cross. Only discard isolated toolbar glyphs, never a name suffix.
+    header.sort(key=lambda i:min(p[0] for p in i['box']))
+    if len(header)>1:
+        last=header[-1]
+        start=min(p[0] for p in last['box'])
+        if (start>=x+w-190 and start-max(p[0] for p in header[-2]['box'])>60
+                and re.fullmatch(r'[+＋*✚×\s]+',last['text'])):
+            header.pop()
+    title=''.join(i['text'] for i in header)
+    return {'screen':screen,'geometry':geometry,'items':items,
+            'aliasTitle':normalize_label(title,settings.get('kind')=='group')!=normalize_label(settings['uiLabel'],settings.get('kind')=='group'),
+            'ownerVisible':all(i['score']>=.8 for i in header) and conversation_label_matches(title,settings),
             'sendButtons':buttons,'capturedAt':captured,'fullInspection':inspected_full,'timing':timings}
 
 
@@ -500,19 +566,42 @@ def local_search_matches(items, settings):
         return section_aliases.get(label.casefold(),label)
     sections=[i for i in items if section_name(i) in
               ('群聊','联系人','好友','最近聊天','搜索网络结果','聊天记录','公众号','小程序','搜一搜')]
+    # A short drop-down leaves ordinary chat rows visible underneath.
+    # Their right-aligned timestamps mark the end of the search overlay.
+    bottom=min((center_y(i)-12 for i in items if min(p[0] for p in i['box'])>=180
+                and i['score']>=.8 and re.fullmatch(r'\d{1,2}[:：]\d{2}',i['text'])),default=float('inf'))
     def local_result(item):
+        if center_y(item)>=bottom or item in sections:return False
         preceding=[s for s in sections if center_y(s)<center_y(item)]
         if not preceding:return False
         section=section_name(max(preceding,key=center_y))
         return section in (('群聊','最近聊天') if settings.get('kind')=='group' else ('联系人','好友','最近聊天'))
-    return [i for i in items if local_result(i) and conversation_label_matches(i['text'],settings,search=True) and i['score']>=.8]
+    # OCR can split the text on either side of an emoji. Reassemble only
+    # immediately adjacent, aligned fragments on the same candidate row.
+    rows=[]
+    for item in sorted(filter(local_result,items), key=lambda i:min(p[0] for p in i['box'])):
+        left=min(p[0] for p in item['box'])
+        for row in rows:
+            prev=row[-1]
+            if abs(center_y(prev)-center_y(item))<=5 and -3<=left-max(p[0] for p in prev['box'])<=28:
+                row.append(item)
+                break
+        else:rows.append([item])
+    contacts=json.loads(BRIDGE_CONFIG.read_text())['contacts'] if settings.get('username') else []
+    return [row[0] for row in rows if all(i['score']>=.8 for i in row)
+            and conversation_label_matches(''.join(i['text'] for i in row),settings,search=True,contacts=contacts)]
 
 
 def ensure_owner(reader, settings, lease, timings=None, health=None):
     if settings.get('kind') == 'group' and settings['uiLabel'].endswith('@chatroom'):
         raise RuntimeError('Group display title is not available in current contact metadata')
+    if settings.get('username') and settings.get('kind') in ('group','private'):
+        if not conversation_label_matches(settings['uiLabel'], settings):
+            raise RuntimeError('Conversation visual identity is ambiguous or stale')
     current=inspected_view(reader,settings,header_only=True,timings=timings,health=health)
-    if current['ownerVisible']:return current
+    # A private alias on the currently open chat needs independent
+    # confirmation via the local search for the complete original name.
+    if current['ownerVisible'] and not (settings.get('kind')=='private' and current.get('aliasTitle')):return current
     g=current['geometry'];x,y=g['X'],g['Y']
     control_sequence(lease,[{'action':'click','x':x+145,'y':y+56},
         {'action':'key','key':'ctrl+a'},
@@ -525,7 +614,9 @@ def ensure_owner(reader, settings, lease, timings=None, health=None):
         try:items=measured_read(reader,'ocr',{'path':'/exchange/desktop.png','rect':region},timings)['items']
         except RuntimeError:items=[]
         exact=local_search_matches(items,settings)
-        if len(exact)!=1:
+        if len(exact)>1:
+            raise RuntimeError('Exact conversation search result is missing or ambiguous')
+        if not exact:
             result=ask_recovery('conversation','Exact conversation search result is missing or ambiguous',g,current['screen'],
                 [{'id':'conversation_candidates',**dict(zip(('x','y','width','height'),region))}])
             if not result or result.get('decision')!='locate' or not result.get('point'):
@@ -630,7 +721,7 @@ def picker_page(geometry):
 def punctuation_candidate(reader,geometry,mention,members,lease,rect,before,timings):
     name=mention['name']
     owners={m['username'] for m in members or [] if name in [m['name'],*(m.get('mentionNames') or [])]}
-    if owners!={mention['username']}:raise RuntimeError('Exact @ member candidate is missing or ambiguous')
+    if owners!={mention['username']}:raise native_quote.MentionUnavailable('Exact @ member candidate is missing or ambiguous')
     seen=set()
     for attempt in range(8):
         page=picker_page(geometry)
@@ -656,7 +747,7 @@ def punctuation_candidate(reader,geometry,mention,members,lease,rect,before,timi
         # Wheel only inside the verified picker. Never use Return to select.
         run(BASE+['xdotool','mousemove',str(left+85),str(top+85)])
         control('scroll',{'leaseId':lease,'direction':'down','count':1})
-    raise RuntimeError('Exact @ member candidate is missing or ambiguous')
+    raise native_quote.MentionUnavailable('Exact @ member candidate is missing or ambiguous')
 
 
 def mention_candidate(items, mention, members=None, render_names=None, *, popup_bottom=None):
@@ -713,11 +804,11 @@ def mention_candidate(items, mention, members=None, render_names=None, *, popup_
                 and max(p[0] for p in box)>min(p[0] for p in box) \
                 and max(p[1] for p in box)>min(p[1] for p in box):
             return {**item,'requiresChipCheck':True,'exactNativeName':True}
-    if len(candidates)!=1:raise RuntimeError('Exact @ member candidate is missing or ambiguous')
+    if len(candidates)!=1:raise native_quote.MentionUnavailable('Exact @ member candidate is missing or ambiguous')
     return candidates[0]
 
 
-def select_mention(reader, current, mention, lease, render_names=None, members=None, *, draft=None, verify=True,timings=None):
+def select_mention(reader, current, mention, lease, render_names=None, members=None, *, draft=None, verify=True,timings=None,allow_quote=False):
     name=mention['name']
     x,y,w,h=(current['geometry'][k] for k in ('X','Y','WIDTH','HEIGHT'))
     # A failed previous attempt can leave the popup visible even after its draft
@@ -743,6 +834,7 @@ def select_mention(reader, current, mention, lease, render_names=None, members=N
                     'beforePath':'/exchange/'+before.name},timings)['items']
                 candidate=mention_candidate(items,mention,members,render_names,popup_bottom=rect[3])
             except RuntimeError as error:
+                if allow_quote and isinstance(error,native_quote.MentionUnavailable):raise
                 result=ask_recovery('mention',error,current['geometry'],current['screen'],
                     [{'id':'mention_candidates','x':rect[0],'y':rect[1],'width':rect[2],'height':rect[3]}],
                     observations={'ocrItems':items,'members':members or [],'renderNames':render_names or [name],
@@ -785,7 +877,7 @@ def select_mention(reader, current, mention, lease, render_names=None, members=N
                 # Recovery may remove it only while it remains unchanged;
                 # unrelated text or a manually extended draft is not owned.
                 draft.expect([copied])
-            raise RuntimeError('Native @ member selection could not be confirmed')
+            raise native_quote.MentionUnavailable('Native @ member selection could not be confirmed')
         return copied
     finally:
         before.unlink(missing_ok=True)
@@ -867,6 +959,7 @@ def deliver(reader, settings, delivery, health=None):
 
 def _deliver(reader, settings, delivery, health=None):
     lease=delivery['leaseId'];attempted=False;draft_ready=False;expected_draft=None;owned=OwnedDraft()
+    quote=None
     started=time.monotonic();composed=None;clicked=None
     timings={}
     for attempt in range(2):
@@ -892,22 +985,52 @@ def _deliver(reader, settings, delivery, health=None):
                         RECOVERY.get()['delivery']['mention']=mention
                         RECOVERY.get()['settings']['members']=prepared.get('mentionMembers') or settings.get('members',[])
                     phase=time.perf_counter()
-                    if mention:select_mention(reader,current,mention,lease,names,
-                        prepared.get('mentionMembers',settings.get('members')),draft=owned,verify=False,timings=timings)
-                    timings['mentionMs']=round((time.perf_counter()-phase)*1000)
-                    prefixes=native_prefixes(names) if mention else ['']
-                    expected=[prefix+delivery['text'] for prefix in prefixes]
-                    # Keep both pre-paste and post-paste text for a failed paste;
-                    # cleanup compares the actual editor before deleting it.
-                    owned.expect([*prefixes,*expected])
-                    phase=time.perf_counter()
-                    composer={'leaseId':lease,'text':delivery['text']}
-                    if not mention:composer['focus']=[x+340,y+h-115]
-                    copied=control('append_composer',composer)['text']
-                    if mention:copied=copied.removeprefix('\u2005')
-                    if copied not in expected:raise RuntimeError('Pasted draft differs from the reviewed reply')
-                    expected_draft=copied;owned.expect([copied])
-                    timings['pasteVerifyMs']=round((time.perf_counter()-phase)*1000)
+                    fallback=bool(mention) and native_quote.eligible(delivery,settings)
+                    members=prepared.get('mentionMembers',settings.get('members')) or []
+                    def append_reviewed(native, quoted=False):
+                        prefixes=native_prefixes(names) if native else ['']
+                        expected=[prefix+delivery['text'] for prefix in prefixes]
+                        owned.expect([*prefixes,*expected])
+                        composer={'leaseId':lease,'text':delivery['text']}
+                        if not native and not quoted:composer['focus']=[x+340,y+h-115]
+                        paste_start=time.perf_counter()
+                        copied=control('append_composer',composer)['text']
+                        add_elapsed(timings,'pasteVerifyMs',paste_start)
+                        if native:copied=copied.removeprefix('\u2005')
+                        if copied not in expected:
+                            # Recover only a known native chip with our exact
+                            # reviewed text. Leave any unrelated edit alone.
+                            if native and fallback and any(copied=='@'+label+'\u2005'+delivery['text']
+                                    for m in members for label in [m['name'],*(m.get('mentionNames') or [])]):
+                                owned.expect([copied])
+                                raise native_quote.MentionUnavailable('Wrong native chip before send')
+                            raise RuntimeError('Pasted draft differs from the reviewed reply')
+                        owned.expect([copied])
+                        return copied
+                    try:
+                        if mention:
+                            select_mention(reader,current,mention,lease,names,members,draft=owned,
+                                           verify=False,timings=timings,allow_quote=fallback)
+                        timings['mentionMs']=round((time.perf_counter()-phase)*1000)
+                        expected_draft=append_reviewed(mention)
+                    except native_quote.MentionUnavailable:
+                        if not fallback or attempted or quote is not None:raise
+                        quote=native_quote.QuoteAttempt(delivery)
+                        current=view(reader,settings,header_only=True)
+                        if not current['ownerVisible'] or current['geometry']!=g or not owned.clear(current,lease):
+                            raise RuntimeError('Cannot safely remove the native mention draft')
+                        quote.check()
+                        source=bridge_call('begin-native-quote',{'leaseId':lease})
+                        if source['actorId']!=mention['username'] or source['roomId']!=settings['username']:
+                            raise RuntimeError('Quote target changed')
+                        current=view(reader,settings,header_only=True)
+                        if not current['ownerVisible'] or current['geometry']!=g or not compose_is_empty(reader,g):
+                            raise RuntimeError('Unable to confirm an empty composer for quote')
+                        quote.select(reader,g,{**source,'names':names})
+                        control('click',{'x':x+340,'y':y+h-124,'capture':False,'leaseId':lease})
+                        timings['quoteFallback']=True
+                        expected_draft=append_reviewed(None,quoted=True)
+                        timings['quoteComposeMs']=round((time.perf_counter()-phase)*1000)
                 else:
                     phase=time.perf_counter()
                     control('click',{'capture':False,'x':x+340,'y':y+h-115,'leaseId':lease})
@@ -920,7 +1043,7 @@ def _deliver(reader, settings, delivery, health=None):
             full=health is not None and time.monotonic()-health['last']>=30
             ready=inspected_view(reader,settings,full=full,timings=timings,health=health)
             if not ready['ownerVisible'] or len(ready['sendButtons'])!=1:
-                ready=model_view(settings,'Recipient or Send button could not be confirmed by OCR',ready) or ready
+                if not quote:ready=model_view(settings,'Recipient or Send button could not be confirmed by OCR',ready) or ready
             if not ready['ownerVisible']:raise RuntimeError('Recipient changed before sending')
             if len(ready['sendButtons'])!=1:raise RuntimeError('Send button is missing or ambiguous')
             cx,cy=ready['sendButtons'][0]
@@ -930,11 +1053,20 @@ def _deliver(reader, settings, delivery, health=None):
             timings['preflightFullInspection']=bool(ready.get('fullInspection',full))
             # Crash on either side of the click is treated as uncertain. The
             # original watermark is durable before the UI may send anything.
+            if quote:
+                if ready['geometry']!=g:raise RuntimeError('Quote window changed')
+                quote.verify(reader,g)
+                verification=measured_read(reader,'prepare-quote',{'source':quote.source},timings)
+                record_prepared(delivery,verification)
+                quote.check()
             record_attempted(delivery)
             composed=time.monotonic();attempted=True
             if RECOVERY.get() is not None:RECOVERY.get()['attempted']=True
             try:
-                control('click',{'capture':False,'x':cx,'y':cy,'leaseId':lease})
+                if quote:
+                    native_quote.checked_click(lease,(cx,cy),[x+317,y+h-99,w-320,96])
+                else:
+                    control('click',{'capture':False,'x':cx,'y':cy,'leaseId':lease})
             except RuntimeError as denied:
                 # These errors originate in control's ui-access check, before
                 # it executes xdotool. A rejected authorization is not a click.
@@ -974,7 +1106,13 @@ def _deliver(reader, settings, delivery, health=None):
                     exc=security;fatal=True
                 except Exception as restore_error:exc=restore_error
             try:
-                inspected=None if fatal or isinstance(exc,ReaderConnectionError) else review_failure(reader,settings,exc,delivery)
+                if quote:
+                    # The original attempt owns this delivery, even after timeout.
+                    # Never re-enter the picker or replay Quote.
+                    inspected=({'ownerVisible':True} if attempted else
+                               view(reader,settings,header_only=True)) if not fatal else None
+                else:
+                    inspected=None if fatal or isinstance(exc,ReaderConnectionError) else review_failure(reader,settings,exc,delivery)
             except DesktopSecurityError as security:
                 inspected=None;exc=security;fatal=True
             except ReaderConnectionError as connection_error:
@@ -988,7 +1126,7 @@ def _deliver(reader, settings, delivery, health=None):
                         confirmation=confirm_delivery(reader,settings,delivery,3 if inspect_media_receipt and delivery['kind']=='image' else 15) or {}
                         print(json.dumps({'event':'sent','kind':delivery['kind'],'serverAcknowledged':True,'recovered':True,**timings,**confirmation}),flush=True)
                         return True
-                    if attempt==0:
+                    if attempt==0 and not quote:
                         if not draft_ready and expected_draft is not None and inspected['ownerVisible']:
                             draft_ready=read_composer(lease).removeprefix('\u2005')==expected_draft
                         if draft_ready or owned.clear(inspected,lease):
@@ -1002,6 +1140,13 @@ def _deliver(reader, settings, delivery, health=None):
                 except Exception as cleanup_error:
                     print(json.dumps({'event':'owned-draft-retained','delivery':delivery['id'],
                         'error':str(cleanup_error)[:200]}),flush=True)
+            if quote and quote.opened and not attempted and not fatal:
+                try:
+                    current=view(reader,settings,header_only=True)
+                    if current['ownerVisible'] and current['geometry']==g:
+                        quote.dismiss(reader,g)
+                except Exception:
+                    print(json.dumps({'event':'quote-preview-retained','id':delivery['id']}),flush=True)
             receipt={'id':delivery['id'],'leaseId':lease,
                 'status':'uncertain' if attempted else 'rejected','uiLabel':settings['uiLabel'],
                 'error':str(exc)[:240]+'; reviewed reply retained for recovery'}
@@ -1048,6 +1193,11 @@ def incoming_args(event,settings):
 def accept_events(events,settings):
     if not events:return
     bridge_call('incoming-batch',{'messages':[incoming_args(e,settings) for e in events]})
+    for event in events:
+        if event.get('kind')=='video':
+            try:VIDEO_DOWNLOADS.observe(event)
+            except Exception as error:
+                print(json.dumps({'event':'video-request-skipped','error':type(error).__name__}),flush=True)
 
 
 def ingest(reader, settings, timings=None):
@@ -1284,6 +1434,19 @@ def send_cycle(reader,settings,health):
                 delivery=bridge_call('next-delivery',{}).get('delivery')
                 if delivery and deliver(reader,settings,delivery,health):
                     return 0
+            task=VIDEO_DOWNLOADS.next()
+            if task:
+                route,cover,deadline=task
+                try:
+                    result=click_download(route,cover,deadline,
+                        lambda:view(reader,route,full=True),conversation_label_matches)
+                except DesktopSecurityError:
+                    raise
+                except Exception as error:
+                    result=type(error).__name__
+                print(json.dumps({'event':'video-download','result':result}),flush=True)
+                health['last']=0.0
+                return 0
             generation_preflight(reader,settings,health)
             # Incoming chat changes invalidate full-screen OCR caches. Do not
             # rescan every refreshed history while waiting for the next reply.

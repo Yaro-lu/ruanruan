@@ -28,12 +28,19 @@ relationship:[{"axis":"familiarity/trust/comfort/openness","effect":"learned/sup
 媒体：选相册用[[ASSET:本轮候选编号]]；确认character_scene的generation_proposed提案用imageRequestId=requestId；取消未发送图片用cancelImageTaskId=对应任务id。每轮至多一个媒体。媒体动作mediaAction由程序计算，状态JSON不填写此字段。未确认的提案不执行，确认生图在文字实际送达后排入后台；回执前不属于已发送。
 引用必须来自本轮双方连续原文，程序绑定实际消息与时间，仅成功投递的状态落库。工具与参数以本轮工具定义为准。`;
 
-export function parseCharacterReply(raw: string): { reply: string; update?: CharacterUpdate } {
+export function parseCharacterReply(raw: string, captureAnswers=false, allowQuietFooter=false): { reply: string; update?: CharacterUpdate; answers?:unknown } {
   const index = raw.indexOf(CHARACTER_STATE_MARKER);
   if (index < 0) return { reply: raw.trim() };
   const reply = raw.slice(0, index).trim();
   try {
-    const value = JSON.parse(raw.slice(index + CHARACTER_STATE_MARKER.length).trim());
+    const body=raw.slice(index + CHARACTER_STATE_MARKER.length).trim();
+    // Some turns close an otherwise complete quiet object with a separate
+    // delimiter. Never salvage actions, relationship changes or arbitrary text.
+    const footer=allowQuietFooter&&!reply && /\r?\n[ \t]*<<<RUANRUAN_(?:END|STATE)>>>$/u.exec(body);
+    const value=JSON.parse(footer?body.slice(0,footer.index):body);
+    if(footer && (Object.keys(value).join()!=='social'||value.social?.mode!=='quiet'||
+      value.social.effect!=='none'||!validSocialDecision(value.social)||
+      Object.keys(value.social).some(k=>!['intent','effect','mode','userQuote','minutes'].includes(k))))return {reply};
     if (!value || Array.isArray(value) || typeof value !== 'object'
       || (value.state !== undefined && (!Array.isArray(value.state) || value.state.length > 2))
       || (value.relationship !== undefined && (!Array.isArray(value.relationship) || value.relationship.length > 2))) return { reply };
@@ -41,7 +48,7 @@ export function parseCharacterReply(raw: string): { reply: string; update?: Char
       || value.social.repair === 'completed' && !reply.includes(value.social.replyQuote))) delete value.social;
     for(const key of ['imageRequestId','cancelImageTaskId'])if(value[key]!==undefined&&(typeof value[key]!=='string'||!/^[a-f0-9-]{36}$/i.test(value[key])))delete value[key];
     const fields = ['social', 'imageRequestId', 'cancelImageTaskId', 'stance', 'state', 'relationship'];
-    return { reply, update: Object.fromEntries(Object.entries(value).filter(([key]) => fields.includes(key))) };
+    return { reply, ...(captureAnswers&&Array.isArray(value.answers)?{answers:value.answers}:{}), update: Object.fromEntries(Object.entries(value).filter(([key]) => fields.includes(key))) };
   } catch { return { reply }; }
 }
 export function createCharacterTurnStore(directory: string) {

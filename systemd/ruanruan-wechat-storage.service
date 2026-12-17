@@ -1,0 +1,12 @@
+[Unit]
+Description=Measure Ruanruan Weixin media and reclaim expired attachments above the limit
+
+[Service]
+Type=oneshot
+WorkingDirectory=/PATH/TO/ruanruan/desktop
+ExecStart=/usr/bin/python3 wechat_storage.py --apply
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=4min
+NoNewPrivileges=true

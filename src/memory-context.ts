@@ -1,3 +1,4 @@
+import { revisionSettings,type RevisionSettings } from './memory-changes.js';
 import {createIdentityStore} from './identity.js';
 import {createMemoryFactStore,localFactSubjectId,type MemoryScope,type StoredMemoryFact} from './memory-fact-store.js';
 import type {PersonContext} from './wechat/channel.js';
@@ -6,7 +7,7 @@ import type {RoomSnapshot} from './desktop/room-context.js';
 
 // Person identity and visibility are independent. The caller supplies additional
 // public scopes only after the conversation router has established participation.
-export function createFactContext(accountId:string,directory:string,person?:PersonContext,work=false) {
+export function createFactContext(accountId:string,directory:string,person?:PersonContext,work=false,revisions?:RevisionSettings) {
   const identities=createIdentityStore(directory);
   const platform=person?.platform??'wechat';
   const identityAccount=person?{platform,channelAccountId:person.accountId,actorId:person.actorId}:undefined;
@@ -15,8 +16,10 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
   const scope:MemoryScope=work?{kind:'work',id:accountId}:person
     ?{kind:group?'group':'private',id:JSON.stringify([platform,person.accountId,group?person.audience:owner!.id])}
     :{kind:'private',id:accountId};
-  const store=createMemoryFactStore(directory);
   const ownSubject=owner?.id??`conversation:${accountId}`;
+  if(!work)revisions??=revisionSettings(accountId,directory);
+  const policy=revisions?{...revisions,scope,actor:ownSubject}:undefined;
+  const store=createMemoryFactStore(directory,policy);
   function speaker(source?:ConversationMessage) {
     const actor=(source?.payload as any)?.chatContext?.actorId;
     return identityAccount&&actor?identities.ensure({...identityAccount,actorId:actor}).id:ownSubject;
@@ -24,6 +27,12 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
   function resolve(subject:string,source?:ConversationMessage):string|undefined {
     if(subject===ownSubject||/^local_[a-f0-9]{24}$/u.test(subject))return subject;
     const legacy=/^participant:([^:]+):(.+)$/u.exec(subject);
+    // A model can echo an actor ID instead of "user". Only resolve this
+    // alias to the actual speaker of this exact message.
+    if (source && identityAccount) {
+      const actor = (source.payload as any)?.chatContext?.actorId;
+      if (actor && (subject === actor || subject === speaker(source))) return speaker(source);
+    }
     const label=legacy?.[2]??subject;
     if(/^(user|本人|我|说话人)$/u.test(label)) {
       return legacy&&identityAccount?identities.ensure({...identityAccount,actorId:legacy[1]}).id:speaker(source);
@@ -51,15 +60,10 @@ export function createFactContext(accountId:string,directory:string,person?:Pers
     }))];
   }
   function relevant(query:string,extraScopes:MemoryScope[]=[],limit=8,relatedPersonIds:string[]=[]):StoredMemoryFact[] {
-    const scopes=[scope,...extraScopes];
+    const scopes=policy?[scope]:[scope,...extraScopes];
     const people=identityAccount?identities.mentioned(query,identityAccount,person!.audience).map(row=>row.id):[];
-    const known=store.knownSubjects({scopes,query,limit:16}).filter(row=>row.subjectName&&query.includes(row.subjectName)).map(row=>row.subjectId);
-    const related=relatedPersonIds.slice(0,4);
-    const subjectIds=[...new Set([...related,ownSubject,...people,...known])];
-    const rows=[...related.flatMap(id=>store.constraints({scopes,subjectIds:[id],limit:2})),
-      ...store.constraints({scopes,subjectIds,limit:4}),
-      ...store.search({scopes,subjectIds,query,limit}),...store.search({scopes,query,limit:4})];
+    const rows=store.contextRows(scopes,query,[ownSubject,...people],relatedPersonIds.slice(0,4),limit);
     return [...new Map(rows.map(row=>[row.id,row])).values()].filter(row => row.stable || row.strength >= 0.08).slice(0,limit);
   }
-  return {store,scope,ownSubject,speaker,resolve,subject,relevant,relatedPeople};
+  return {store,scope,policy,ownSubject,speaker,resolve,subject,relevant,relatedPeople};
 }

@@ -1,6 +1,7 @@
 import {createIdentityStore,type IdentityView} from './identity.js';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
+import {conversationalName,isSearchNumber} from './desktop/identity.js';
 import {conversationAccount} from './conversation-scope.js';
 import type {ChatContext} from './wechat/channel.js';
 import {type DesktopConfig,type DesktopContact} from './desktop/config.js';
@@ -76,7 +77,7 @@ export function createCrossConversation(config:DesktopConfig,options:{identityDi
   function groupRoute(contact:DesktopContact,context:ChatContext,member?:NonNullable<DesktopContact['members']>[number]):CrossConversationRoute {
     const person=member?identity(member.username,contact.username!):identity(context.actorId,contact.username!);
     const target:ChatContext={kind:'group',conversationId:contact.username!,conversationName:contact.uiLabel,
-      actorId:member?.username??context.actorId,actorName:member?.name??context.actorName,...(person?{person}:{})};
+      actorId:member?.username??context.actorId,actorName:member?conversationalName(contact,member.username):context.actorName,...(person?{person}:{})};
     return {kind:'group',peerId:contact.peerId,conversationId:contact.username!,conversationName:contact.uiLabel,
       storageAccountId:conversationAccount(base,contact.peerId,target).accountId,context:target,scope:groupScope(contact.username!),
       ...(member?{mention:{username:member.username,name:member.name},personId:person?.id}:{})};
@@ -103,12 +104,14 @@ export function createCrossConversation(config:DesktopConfig,options:{identityDi
       const person=identity(actor);if(!person)continue;
       const shared=allowed.groups.filter(({contact:group})=>(group.members??[]).some(member=>member.username===actor));
       if(person.id!==allowed.person.id&&!shared.length)continue;
-      const context:ChatContext={kind:'private',conversationId:actor,conversationName:contact.uiLabel,
-        actorId:actor,actorName:contact.actorName??contact.uiLabel,person};
-      candidates.push({route:{kind:'private',peerId:contact.peerId,conversationId:actor,conversationName:contact.uiLabel,
+      const actorName=conversationalName(contact,actor);
+      const title=isSearchNumber(contact.uiLabel)?actorName:contact.uiLabel;
+      const context:ChatContext={kind:'private',conversationId:actor,conversationName:title,
+        actorId:actor,actorName,person};
+      candidates.push({route:{kind:'private',peerId:contact.peerId,conversationId:actor,conversationName:title,
         storageAccountId:conversationAccount(base,contact.peerId,context).accountId,context,personId:person.id,
         scope:{kind:'private',id:JSON.stringify(['wechat',config.accountId,person.id])}},
-        ids:[contact.peerId,actor,person.id],names:unique([contact.uiLabel,contact.actorName,...aliasNames(person),
+        ids:[contact.peerId,actor,person.id],names:unique([title,actorName,...aliasNames(person),
           ...shared.flatMap(({contact:group})=>aliasNames(identity(actor,group.username!)))])});
     }
     const result=choose(candidates,input.query);
@@ -119,7 +122,7 @@ export function createCrossConversation(config:DesktopConfig,options:{identityDi
     return choose(members.map(member=>{const person=identity(member.username,contact.username!);return {
       route:groupRoute(contact,input.context,member),ids:unique([member.username,person?.id]),
       names:unique([member.name,...(member.mentionNames??[]),member.profile?.nickname,member.profile?.roomNickname,
-        member.profile?.remark,member.profile?.wechatId,...aliasNames(person)])};}),input.member);
+        member.profile?.remark,member.profile?.wechatId,...aliasNames(person)]).filter(n=>n!==member.profile?.remark||!isSearchNumber(n))};}),input.member);
   }
   function publicContext(input:{context:ChatContext;query?:string;room?:string;limit?:number}):CrossPublicContext {
     if(input.context.kind!=='private')return {status:'not_private',rooms:[]};

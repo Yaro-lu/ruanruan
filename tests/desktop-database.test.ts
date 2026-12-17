@@ -395,3 +395,79 @@ test('voice waiting has a deadline and late transcription enriches the same occu
   assert.equal(f.store.takeIncoming(),undefined);
   assert.equal(f.store.storedIncoming(input.sourceMessageId)?.localMedia?.transcript?.text,transcript.text);
 });
+
+function quoteFixture(t:TestContext,body='明天去哪里钓鱼') {
+  const f=fixture(t);f.config.multiUser=true;
+  const old=process.env.WCB_NATIVE_QUOTE_PEERS;
+  t.after(()=>{if(old===undefined)delete process.env.WCB_NATIVE_QUOTE_PEERS;else process.env.WCB_NATIVE_QUOTE_PEERS=old;});
+  process.env.WCB_NATIVE_QUOTE_PEERS='trial';
+  f.config.contacts.push({peerId:'trial',uiLabel:'群',identityNote:'fixture',kind:'group',
+    username:'123@chatroom',members:[{username:'alice',name:'✨'},{username:'bob',name:'✨'}]});
+  const incoming=(sender:string,id:number,text:string)=>{
+    const p={...f.proof('in',id,text),conversationUsername:'123@chatroom',senderUsername:sender,atUsernames:['wxid_self']};
+    return f.store.incoming({peerId:'trial',uiLabel:'群',sourceMessageId:databaseSourceId(p),text:p.text,database:p});
+  };
+  const src=incoming('alice',3,body);
+  const input={peerId:'trial',clientId:'one',kind:'text' as const,text:'看看天气',context:'desktop:'+src.seq,
+    profile:'companion' as const,mention:{username:'alice',name:'✨'}};
+  const task=f.store.enqueue(input);
+  const leaseId=f.store.claimDelivery()!.leaseId!;
+  f.store.authorizeDelivery(task.id);
+  const receipt={id:task.id,leaseId,status:'sent' as const,uiLabel:'群'};
+  const nativeQuote={roomId:'123@chatroom',serverId:'1003',actorId:'alice'};
+  const database={...f.proof('out',7,'<msg/>'),conversationUsername:'123@chatroom',messageType:49,
+    displayText:input.text,atUsernames:[] as string[],nativeQuote};
+  return {f,input,incoming,receipt,database,nativeQuote,leaseId};
+}
+
+test('only one switch per authorized delivery and an exact quote proof settles the original task',t=>{
+  const {f,input,receipt,database,nativeQuote,leaseId}=quoteFixture(t);
+  assert.throws(()=>f.store.receipt({...receipt,database}));
+  assert.throws(()=>f.store.beginNativeQuote('other'));
+  assert.equal(f.store.beginNativeQuote(leaseId).serverId,nativeQuote.serverId);
+  assert.throws(()=>f.store.beginNativeQuote(leaseId));
+  for(const wrong of [{displayText:'changed'},{messageType:1},{nativeQuote:undefined},{atUsernames:['bob']},
+      {nativeQuote:{...nativeQuote,serverId:'1001'}},{nativeQuote:{...nativeQuote,actorId:'bob'}}]){
+    assert.throws(()=>f.store.receipt({...receipt,database:{...database,...wrong}}));
+  }
+  assert.equal(f.store.receipt({...receipt,database}).status,'sent');
+  assert.equal(f.store.enqueue(input).status,'sent');
+  assert.equal(f.store.claimDelivery(),undefined);
+});
+
+test('a quote timeout can only be reconciled under its original lease',t=>{
+  const {f,input,receipt,database,leaseId}=quoteFixture(t);
+  f.store.beginNativeQuote(leaseId);
+  f.store.receipt({...receipt,status:'uncertain',error:'timeout'});
+  assert.equal(f.store.enqueue(input).status,'uncertain');
+  assert.equal(f.store.claimDelivery(),undefined);
+  assert.throws(()=>f.store.reconcileReceipt({...receipt,leaseId:'another',database}));
+  assert.equal(f.store.reconcileReceipt({...receipt,database}).status,'sent');
+  assert.throws(()=>f.store.beginNativeQuote(leaseId));
+});
+
+test('no fallback for repeated text, superseded originals, or unconfigured groups',t=>{
+  const {f,incoming,leaseId}=quoteFixture(t);
+  process.env.WCB_NATIVE_QUOTE_PEERS='unrelated';
+  assert.throws(()=>f.store.beginNativeQuote(leaseId),/Ineligible/);
+  process.env.WCB_NATIVE_QUOTE_PEERS='trial';
+  incoming('bob',4,'明天去哪里钓鱼');
+  assert.throws(()=>f.store.beginNativeQuote(leaseId),/Ambiguous/);
+  incoming('alice',5,'等一下');
+  assert.throws(()=>f.store.beginNativeQuote(leaseId),/superseded/);
+});
+
+test('short ambiguous text never authorizes a quote',t=>{
+  const {f,leaseId}=quoteFixture(t,'好的');
+  assert.throws(()=>f.store.beginNativeQuote(leaseId),/short/);
+});
+
+test('wildcard admits any eligible room only under its own active lease and source',t=>{
+  const {f,leaseId}=quoteFixture(t);
+  delete process.env.WCB_NATIVE_QUOTE_PEERS;
+  assert.throws(()=>f.store.beginNativeQuote(leaseId),/Ineligible/);
+  process.env.WCB_NATIVE_QUOTE_PEERS='*';
+  assert.throws(()=>f.store.beginNativeQuote('different-lease'),/Inactive/);
+  assert.equal(f.store.beginNativeQuote(leaseId).roomId,'123@chatroom');
+  assert.throws(()=>f.store.beginNativeQuote(leaseId),/Ineligible/);
+});

@@ -31,10 +31,16 @@ const pending = new Map();
 const requests = new Map();
 const cancelOnDisconnect = new WeakSet();
 const ownedTurns = new Map();
+// A status notification can precede the final completion event. Keep the
+// submitting connection's last turn for a bounded, read-only confirmation.
+const submittedTurns = new WeakMap();
 function ownTurn(socket, threadId, turnId) {
   if (!cancelOnDisconnect.has(socket) || !threadId || !turnId) return;
   if (socket.destroyed) interruptDetachedTurn(threadId, turnId);
-  else ownedTurns.set(`${threadId}:${turnId}`, {socket, threadId, turnId});
+  else {
+    submittedTurns.set(socket, {threadId, turnId});
+    ownedTurns.set(`${threadId}:${turnId}`, {socket, threadId, turnId});
+  }
 }
 function interruptDetachedTurn(threadId, turnId) {
   void maintenanceRpc('turn/interrupt', {threadId, turnId})
@@ -169,7 +175,10 @@ const allowed = new Set(['thread/start', 'thread/resume', 'thread/name/set', 'th
   'turn/start', 'turn/steer', 'turn/interrupt', 'thread/compact/start', 'account/read']);
 const server = createServer(socket => {
   clients.set(socket, new Set());
-  createInterface({ input: socket }).on('line', line => {
+  // readline re-emits socket errors. A timed-out worker must only close its own connection.
+  const input = createInterface({ input: socket });
+  input.on('error', () => socket.destroy());
+  input.on('line', line => {
     let value;
     try { value = JSON.parse(line); } catch { return; }
     if (value.method === 'initialize') {
@@ -178,6 +187,24 @@ const server = createServer(socket => {
     }
     if (value.method === 'initialized') return;
     if (!value.method && requests.get(value.id) === socket) { requests.delete(value.id); send(value); return; }
+    if (value.method === 'wechat/confirmFinal') {
+      const owned = submittedTurns.get(socket);
+      const {threadId, turnId, itemId, text} = value.params ?? {};
+      const respond = confirmed => reply(socket, {id:value.id, result:{confirmed}});
+      if (!owned || owned.threadId !== threadId || owned.turnId !== turnId || !itemId ||
+          typeof text !== 'string' || !text || ephemeralThreads.has(threadId)) return respond(false);
+      // No access to arbitrary history. Fetch a single turn, disclose only
+      // whether its committed final answer matches the one already streamed.
+      void maintenanceRpc('thread/turns/list',{threadId,sortDirection:'desc',limit:1,itemsView:'full'}).then(page=>{
+        const turn=page?.data?.[0], item=turn?.items?.at(-1);
+        const ok=submittedTurns.get(socket)===owned && turn?.id===turnId &&
+          turn.status==='completed' && !turn.error && turn.itemsView==='full' &&
+          item?.type==='agentMessage' && item.phase==='final_answer' && item.id===itemId && item.text===text;
+        if (ok) ownedTurns.delete(`${threadId}:${turnId}`);
+        respond(ok);
+      }).catch(()=>respond(false));
+      return;
+    }
     if (!allowed.has(value.method)) { reply(socket, { id: value.id, error: { code: -32601, message: 'Unsupported runtime request' } }); return; }
     if (value.method === 'threadSection/create' && value.params?.name === CHARACTER_SECTION_NAME) {
       void sections.section().then(section => reply(socket, { id: value.id, result: { section } }),

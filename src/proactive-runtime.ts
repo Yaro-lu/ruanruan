@@ -116,8 +116,9 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
   async function generate(a:ProactiveAttempt) {
     const runtime=runtimes().find(r=>r.account.accountId===a.accountId);if(!runtime)throw Error('Private runtime unavailable');
     const account=conversationAccount(base,a.peerId,runtime.session.chatContext),memory=createMemoryStore(a.accountId,undefined,account.person);
+    const visibility=memory.view?.snapshot();
     const forgotten=memory.load().forgotten??[];
-    const recent=createConversationStore(a.accountId,a.peerId).recent(16,'companion').filter(r=>r.seq>(runtime.session.conversationAfter??0))
+    const recent=createConversationStore(a.accountId,a.peerId).recent(16,'companion').filter(r=>(!visibility||visibility.message(r))&&r.seq>(runtime.session.conversationAfter??0))
       .map(r=>({id:r.id,at:r.at,direction:r.direction,text:redactForgotten(r.text,forgotten,r.at).slice(0,500)}));
     const query=recent.filter(r=>r.direction==='in').slice(-3).map(r=>r.text).join('\n');
     const world=memory.life.chatSnapshot(memory.dir,query),persona=loadPersonaSnapshot(true);
@@ -134,10 +135,14 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
       conversation:{accountId:a.accountId,peerId:a.peerId,person:account.person,messageIds:[],after:runtime.session.conversationAfter},
       timeoutMs:40000,signal:controller!.signal};
     state.update(a.id,{model:options.model,persona:persona.fingerprint});
-    const text=await draftProactive(options,memory,{run:runCodex,review:reviewCharacterReply,checkpoint:()=>guard(a),save:change=>state.update(a.id,change)});
+    const verify=()=>{
+      if(visibility&&memory.view?.snapshot().version!==visibility.version)throw Error('Proactive memory changed');
+    };
+    verify();
+    const text=await draftProactive(options,memory,{run:runCodex,review:reviewCharacterReply,checkpoint:()=>{verify();guard(a);},save:change=>state.update(a.id,change)});
     if(text===undefined)return;
-    guard(a);state.update(a.id,{status:'sending',text});
-    const sender=createDesktopSender(loadDesktopConfig(),{journalAccountId:a.accountId,beforeSend:readQueue=>guard(a,readQueue)});
+    verify();guard(a);state.update(a.id,{status:'sending',text});
+    const sender=createDesktopSender(loadDesktopConfig(),{journalAccountId:a.accountId,beforeAuthorize:verify,beforeSend:readQueue=>guard(a,readQueue)});
     const ack=await sender.inThread(undefined,()=>sender.sendText(a.peerId,a.token,text,a.id),'companion');
     const confirmed=store().deliveryByClient(a.id);
     if(!ack.messageIdPresent||confirmed?.status!=='sent'||!confirmed.evidence?.database?.serverId)throw Error('Proactive receipt not confirmed');

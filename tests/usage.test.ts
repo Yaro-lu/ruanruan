@@ -8,3 +8,9 @@ test('usage keeps missing cache writes unknown and never adds cache input twice'
  assert.equal(totals.cacheWriteInputTokens,undefined);
  assert.equal(sumReportedUsage([first,{}]).inputTokens,undefined);
 });
+
+test('prompt cache hits are a subset of the input and a missing report stays unknown',()=>{
+  assert.equal(tokenUsage({prompt_tokens:110,prompt_cache_hit_tokens:61}).cachedInputTokens,61);
+  assert.equal(tokenUsage({prompt_tokens:110,prompt_cache_hit_tokens:0}).cachedInputTokens,0);
+  assert.equal(tokenUsage({prompt_tokens:110}).cachedInputTokens,undefined);
+});

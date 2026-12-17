@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Weixin storage in the quiet period
+
+[Timer]
+OnCalendar=*-*-* 04:18:00
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

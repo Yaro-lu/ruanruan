@@ -30,6 +30,7 @@ export interface IncomingMessage extends WeixinMessage {
   scheduledRoomCheck?: boolean;
   desktopSourceId?: string;
   desktopVoiceWaitUntil?: number;
+  desktopVideoWaitUntil?: number;
   replyTo?: import('../desktop/room-context.js').MessageReference;
   mentions?:string[];
   desktopMedia?: import('../desktop/room-context.js').RoomMedia;
@@ -43,7 +44,7 @@ export interface WechatSender {
   startTyping(peerId: string, context: string): { stop(): Promise<void> };
   forConversation?(storageAccountId: string, mention?: {username:string;name:string}|null, participantId?:string): WechatSender;
 }
-export interface SendMediaOptions { clientId?: string; beforeSend?: () => void; notifyRecipient?: boolean }
+export interface SendMediaOptions { preflight?:()=>void; clientId?: string; beforeSend?: () => void; notifyRecipient?: boolean }
 export interface ChannelCallbacks {
   onMessage(message: IncomingMessage): Promise<void>;
   onSessionExpired(): void;

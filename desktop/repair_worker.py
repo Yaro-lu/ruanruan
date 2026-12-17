@@ -19,6 +19,8 @@ from background_budget import background_slot
 from repair_capsule import isolated_model
 from update_notes import record_repair_update
 
+REPAIR_MODEL = 'gpt-6.3-astra'
+REPAIR_EFFORT = 'medium'
 MODEL_SECONDS = 15 * 60
 RESULT_SCHEMA = {'type': 'object', 'additionalProperties': False,
                  'required': ['summary', 'tests', 'changedFiles'],
@@ -70,8 +72,8 @@ def finish(identifier, status, settings, **changes):
 
 def model_command(workspace, directory):
     command = ['codex', 'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-rules', '--strict-config',
-               '-m', 'gpt-6.1-sol',
-               '-c', 'model_reasoning_effort=high', '-c', 'service_tier=default',
+               '-m', REPAIR_MODEL,
+               '-c', f'model_reasoning_effort={REPAIR_EFFORT}', '-c', 'service_tier=default',
                '-c', 'features.fast_mode=false', '-c', 'approval_policy=never',
                '-c', 'default_permissions="repair"',
                '-c', 'web_search="disabled"', '-c', 'features.apps=false']
@@ -168,7 +170,7 @@ def run_model(value, workspace):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.communicate()
     update_incident(value['id'], threadId=collect_thread_id(directory), ephemeral=True,
-                    model='gpt-6.1-sol', effort='high', fast=False,
+                    model=REPAIR_MODEL, effort=REPAIR_EFFORT, fast=False,
                     modelSeconds=round(time.monotonic() - started, 3))
     if timed_out:
         raise RuntimeError('独立修复达到15分钟时限，未部署')

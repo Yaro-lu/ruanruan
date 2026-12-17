@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { DesktopConfig, DesktopContact } from '../desktop/config.js';
+import { conversationalName } from '../desktop/identity.js';
 import type { VisibleIncoming } from '../desktop/store.js';
 
 export function gatewaySchema(db: DatabaseSync) {
@@ -28,7 +29,7 @@ export function gatewayIncoming(db: DatabaseSync, config: DesktopConfig, contact
   const payload = {
 protocolVersion: 1, eventId: id, eventType: previous ? 'message.updated' : 'message.received',
     accountId: config.accountId, roomId: contact.username, routeRevision: route.revision, messageId: source,
-    occurredAt: proof.createdAt, receivedAt: now, sender: { id: proof.senderUsername, displayName: contact.members?.find(m => m.username === proof.senderUsername)?.name ?? input.actor?.name ?? proof.senderUsername },
+    occurredAt: proof.createdAt, receivedAt: now, sender: { id: proof.senderUsername, displayName: conversationalName(contact,proof.senderUsername,input.actor?.name ?? proof.senderUsername) },
     self: proof.senderUsername === proof.selfUsername, contextOnly: !!previous || !!input.contextOnly || proof.senderUsername === proof.selfUsername,
     content: { type: sharedCard ? 'card' : input.media?.kind ?? 'text',
       text: sharedCard ? '' : input.text,

@@ -129,3 +129,26 @@ test('person reset clears central fact revisions and documents only in the selec
   assert.equal(store.upsert({ ...fact, source: { ...source, messageId: 'after-reset', at: new Date(result.cutoff + 1).toISOString() } }).action, 'created');
   sqlite(f.index.path, db => assert.doesNotMatch(JSON.stringify(db.prepare('SELECT value FROM documents').all()), new RegExp(old.id)));
 });
+
+test('T15 a member reset in protected storage invalidates only this subject in this group',async t=>{
+  const {createMemoryEventStore}=await import('../src/memory-events.js');
+  const {pinRevisionProfile}=await import('../src/memory-changes.js');
+  const f=fixture('scoped-revisions'),directory=f.directory;
+  const scope={kind:'group' as const,id:JSON.stringify(['wechat','bot',f.target.roomId])};
+  const prior=process.env.WCB_MEMORY_REVISIONS_FILE,file=join(directory,'rules.json');
+  t.after(()=>{if(prior===undefined)delete process.env.WCB_MEMORY_REVISIONS_FILE;else process.env.WCB_MEMORY_REVISIONS_FILE=prior;});
+  process.env.WCB_MEMORY_REVISIONS_FILE=file;
+  writeFileSync(file,JSON.stringify({version:1,rules:[{account:f.target.storageAccountId,directory,attributes:[]}]}));
+  pinRevisionProfile(f.target.storageAccountId,directory);
+  const store=createMemoryFactStore(directory);
+  store.migrateRevisions();createMemoryEventStore(directory).migrateRevisions();
+  for(const actor of [f.target.personId,'person:other']){
+    createMemoryFactStore(directory,{scope,actor,attributes:[]}).upsert({
+      scope,subjectId:actor,attribute:'sample',value:'unchanged',
+      source:{speakerId:actor,messageId:'message-'+actor,at:'2026-01-01T00:00:00Z',quote:'evidence'}});
+  }
+  const result=resetPersonData(f.target,directory);
+  assert.equal(result.factsForgotten,1);
+  assert.deepEqual(store.search({scope}).map(f=>f.subjectId),['person:other']);
+  sqlite(store.path,db=>assert.equal(db.prepare('SELECT COUNT(*) n FROM rr_barriers').get()?.n,1));
+});

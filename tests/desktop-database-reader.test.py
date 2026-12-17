@@ -38,6 +38,71 @@ reader_module=importlib.util.module_from_spec(spec)
 with patch.dict(sys.modules,modules):spec.loader.exec_module(reader_module)
 
 class ReaderTests(unittest.TestCase):
+    def test_structured_contact_metadata_only_reads_gender_field(self):
+        try:
+            import google.protobuf
+        except ImportError:
+            self.skipTest('reader protobuf package not installed')
+        def profile(data,**props):
+            return reader_module.Reader.contact_profile(types.SimpleNamespace(extra_buffer=data,**props))
+        self.assertEqual(profile(b'\x10\x01\x22\x03abc'),{'gender':'男'})
+        self.assertEqual(profile(b'\x22\x02\x10\x01\x10\x02'),{'gender':'女'})
+        for raw in (b'\x10\x00',b'\x22\x02\x10\x01',b'\x10\x03',b'\x10\x01\x10\x02',b'\x10\x01\x10'):
+            self.assertEqual(profile(raw),{})
+        self.assertEqual(profile(b'\x10\x01',description='性别：女'),{})
+
+    def test_moments_only_recent_original_caption_with_matching_author_and_unsigned_id(self):
+        def post(text='我是女生',author='abc',tid=(1<<64)-1,style=2,at=19999999,extra=''):
+            return f"""<SnsDataItem><TimelineObject><id>{tid}</id><username>{author}</username>
+            <createTime>{at}</createTime><private>0</private><contentDesc><![CDATA[{text}]]></contentDesc>
+            {extra}<ContentObject><type>{style}</type></ContentObject></TimelineObject></SnsDataItem>"""
+        read=lambda raw:reader_module.moments_declaration('abc',-1,raw,20000000)
+        self.assertEqual(read(post()),('女',True,19999999))
+        self.assertEqual(read(post('作为一个女生，今天有点无语')),('女',False,19999999))
+        for value in [post(author='other'),post(tid=11),post(style=3),post(at=100),
+                      post(at=20000002),post(extra='<sourceUserName>xy</sourceUserName>'),
+                      post(''),post('“我是女生”'),post('我是女生吗'),post('我是女生的朋友'),
+                      post('如果我是女生'),post('我是男朋友'),post('我女儿是女生'),'<bad']:
+            self.assertIsNone(read(value))
+        db=Mock()
+        db.execute_query.return_value=[(-1,post('作为一个女生，今天天气好'))]
+        with patch.object(reader_module.time,'time',return_value=20000000):
+            self.assertIsNone(reader_module.moments_gender(db,'abc'))
+            db.execute_query.return_value.append((11,post('本人是女生，来参加跑步',tid=11,at=19800000)))
+            self.assertEqual(reader_module.moments_gender(db,'abc'),'女')
+            db.execute_query.return_value.append((12,post('本人男',tid=12)))
+            self.assertIsNone(reader_module.moments_gender(db,'abc'))
+            db.execute_query.side_effect=RuntimeError('optional cache unavailable')
+            self.assertIsNone(reader_module.moments_gender(db,'abc'))
+
+    def test_only_missing_private_profile_consults_moments_once(self):
+        reader=reader_module.Reader()
+        reader.db=Mock()
+        reader.owner=types.SimpleNamespace(username='owner')
+        reader.settings={'ownerPeerId':'owner'}
+        friend=types.SimpleNamespace(is_chatroom=False,username='friend',display_name='昵称',flag=1)
+        with patch.object(reader_module,'moments_gender',return_value='女') as discover:
+            friend.sex=1
+            self.assertEqual(reader.route(friend)['profile'],{'gender':'男'})
+            friend.description='性别：女'
+            self.assertEqual(reader.route(friend)['profile'],{})
+            discover.assert_not_called()
+            friend.description='';friend.sex=0
+            for _ in range(3):
+                self.assertEqual(reader.route(friend)['profile'],{'gender':'女','genderSource':'moments'})
+            discover.assert_called_once_with(reader.db,'friend')
+            friend.sex=1
+            self.assertEqual(reader.route(friend)['profile'],{'gender':'男'})
+
+    def test_gender_profile_only_exports_explicit_metadata(self):
+        profile=reader_module.Reader.contact_profile
+        for description in ('女神','女朋友','我的儿子','性别：男，妻子女','男'):
+            self.assertEqual(profile(types.SimpleNamespace(description=description)),{})
+        self.assertEqual(profile(types.SimpleNamespace(description='性别：女性')),{'gender':'女'})
+        self.assertEqual(profile(types.SimpleNamespace(sex=1)),{'gender':'男'})
+        self.assertEqual(profile(types.SimpleNamespace(sex=1,description='性别：女')),{})
+        self.assertEqual(profile(types.SimpleNamespace(sex=0,nick_name='妹妹')),{'nickname':'妹妹'})
+
     def setUp(self):
         # The upstream parser lives only in the reader image. Individual voice
         # fixtures supply its result; all other fake media has no transcript.
@@ -69,6 +134,49 @@ class ReaderTests(unittest.TestCase):
                         {'watermarks':{'original.db':-1}},{'attemptedAt':99},{'startedAt':float('nan')},
                         {'kind':'image','fileMd5':''},{'mention':{'name':'Alice'}}):
             with self.subTest(changes=changes),self.assertRaises(ValueError):r.reconcile({**checkpoint,**changes})
+
+    def test_native_quote_xml_requires_exact_actor_room_body_and_original_id(self):
+        target={'serverId':'7823212345678901234','roomId':'group@chatroom','actorId':'alice'}
+        action=types.SimpleNamespace(native_quote=target,quote_sender='self',content='你好&你')
+        xml=('<msg><appmsg><type>57</type><title>你好&amp;你</title><refermsg><type>1</type>'
+             '<svrid>7823212345678901234</svrid><fromusr>group@chatroom</fromusr>'
+             '<chatusr>alice</chatusr></refermsg></appmsg></msg>')
+        row=[None]*18;row[1]=77;row[2]=(57<<32)+49;row[12]=xml
+        verifier=reader_module.DesktopSendVerifier()
+        self.assertTrue(verifier._content_matches(action,row))
+        for old,new in [('57','33'),('你好','再见'),('7823','9823'),('group@','different@'),
+                         ('alice','bob'),('<refermsg>','<refermsg/><refermsg>'),('<type>1','<type>3')]:
+            row[12]=xml.replace(old,new)
+            self.assertFalse(verifier._content_matches(action,row))
+        row[12]=xml;row[11]='<msgsource><atuserlist>bob</atuserlist></msgsource>'
+        self.assertFalse(verifier._content_matches(action,row))
+        row[11]=None;row[2]=1
+        self.assertFalse(verifier._content_matches(action,row))
+
+    def test_quote_preserves_watermark_and_recovers_only_same_binding(self):
+        r=reader_module.Reader();r.binding=lambda:{'selfUsername':'self'}
+        r.db=types.SimpleNamespace(user_info=types.SimpleNamespace(account='self'),get_contact_by_username=lambda _:object())
+        r.delivery_kind='text';r.mention={'username':'alice','name':'✨'};r.target='group@chatroom'
+        r.verifier=types.SimpleNamespace(sender='self',watermarks={'a':2},started_at=100,file_md5='')
+        r.action=types.SimpleNamespace(content='answer',at_user_names=['✨'])
+        source=dict(actorId='alice',serverId='743',roomId=r.target,shard='a',localId=2,text='question')
+        r.find_message=Mock(return_value=None)
+        with self.assertRaises(RuntimeError):r.prepare_quote(source)
+        r.find_message.return_value=[1]
+        r.proof=Mock(return_value=dict(serverId='743',senderUsername='alice',messageType=1,text='changed'))
+        with self.assertRaises(RuntimeError):r.prepare_quote(source)
+        r.proof.return_value['text']='question'
+        checkpoint=r.prepare_quote(source)['verification']
+        with self.assertRaises(RuntimeError):r.prepare_quote(source)
+        self.assertEqual(checkpoint['watermarks'],{'a':2})
+        checkpoint['attemptedAt']=104
+        r.verify=Mock(return_value={'pending':True})
+        with patch.object(reader_module,'DesktopSendVerifier',return_value=Mock()):
+            r.reconcile(checkpoint)
+            self.assertEqual(r.action.native_quote['serverId'],'743')
+            r.verify.assert_called_once_with(wait=False)
+            checkpoint['nativeQuote']['actorId']='bob'
+            with self.assertRaises(ValueError):r.reconcile(checkpoint)
 
     def audio_reader(self):
         r=reader_module.Reader();r.settings={'accountDirectory':'self_abcd'}

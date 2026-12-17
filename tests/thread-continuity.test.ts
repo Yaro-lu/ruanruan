@@ -83,3 +83,13 @@ test('obsolete per-member group sessions retire only after a canonical room thre
  assert.equal(retireLegacyGroupSession(base,'legacy',saved,{...current,threadId:undefined}),undefined);
  assert.equal(retireLegacyGroupSession(base,'legacy',saved,{...current,chatContext:{...context,conversationId:'other@chatroom'}}),undefined);
 });
+
+test('T06 confirmed-only mode retains receipts and clears unconfirmed candidate actions',()=>{
+ const session=initial();
+ retainReviewedContext(session,{threadId:'same-thread',replyText:'待发',commands:[],fileChanges:[],
+   characterUpdate:{imageRequestId:'draft-only'}});
+ retainDeliveryContext(session,['第一条'],true);
+ assert.deepEqual(session.threadFeedback?.delivery?.confirmedTexts,['第一条']);
+ assert.equal(session.threadFeedback?.reviewed?.characterUpdate,null);
+ assert.doesNotMatch(JSON.stringify(session.threadFeedback),/待发|draft-only/);
+});

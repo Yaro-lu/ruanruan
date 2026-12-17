@@ -13,6 +13,7 @@ import { searchMedia, describeMedia, MEDIA_ROOT, type CatalogCandidate } from '.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { searchSceneReferences, describeSceneReference } from './scene-references.js';
+import { placeholder } from './memory-selection.js';
 import { createHash } from 'node:crypto';
 import { createMemeClient, memeConfig, MEME_TOOL_SPEC } from './memecub.js';
 import { memoryEmbeddingConfig } from './embeddings.js';
@@ -23,6 +24,8 @@ import {createCrossDeliveryPlans} from './cross-delivery.js';
 import type {MemoryScope} from './memory-fact-store.js';
 import { createRecallEvidence } from './memory-evidence.js';
 import { IMAGE_CAMERA_MODES, IMAGE_CAPTURE_MOMENTS } from './image-composition.js';
+import {photoPlan} from './appearance-view.js';
+import {appearanceSettings} from './memory-changes.js';
 import {appearanceSources} from './character-appearance.js';
 
 export const WECHAT_TOOL_SPECS = [
@@ -76,6 +79,12 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
     }
   }catch{/* Non-desktop adapters keep their own channel capabilities. */}
   const imageRequests: ImageProposal[]=[];
+  const proofDirectory=options.memoryRoot??options.directory??DATA_DIR;
+  const strict=!!appearanceSettings(accountId,proofDirectory);
+  const specs=strict?WECHAT_TOOL_SPECS.map(spec=>spec.name!=='character_scene'?spec:{
+    ...spec,inputSchema:{...spec.inputSchema,properties:{...spec.inputSchema.properties,
+      recreatedAt:{type:'string',description:'复现过去外貌时必须指定当时的 ISO 时间，带时区。没有明确日期就别申请复现。'}}}
+  }):WECHAT_TOOL_SPECS;
   const imageConfig=imageGenerationConfig(options.directory);
   let forgotten = false;
   let memeSearches = 0;
@@ -95,7 +104,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
       .map(row => ({ ...row, text: redactForgotten(row.text, forgotten, row.at) }));
   }
   return {
-    specs: [...fishing.specs,...(crossPlans?.specs??[]), ...(options.roomId?[{type:'function',name:'media_view',description:'按需查看当前群消息中的实际图片或图片表情包。id来自群上下文的media.id或replyTo.media.id。引用指向原图，不是新发了一张图。需要小字或细节时可用detail=true或crop=[x,y,width,height]（0至1比例）看局部；未知图片不猜测。',inputSchema:{type:'object',properties:{id:{type:'string'},detail:{type:'boolean'},crop:{type:'array',items:{type:'number',minimum:0,maximum:1},minItems:4,maxItems:4}},required:['id'],additionalProperties:false}}]:[]), ...WECHAT_TOOL_SPECS.map(spec=>spec.name==='character_scene' && imageConfig ? {...spec,description:spec.description+' 当前已启用异步生图：愿意分享且没有合适照片时用allowGeneration=true，并附scene画面描述、caption配文；优先素材，后台生成不阻塞文字。杂货店的收银台、货架通道、杯子区、门面有固定店景参考，会返回sceneReferences；可用sceneReferenceId明确选择，或在scene说明区域、时段后自动匹配。返回generation_proposed后在状态imageRequestId确认。'} : spec), ...(memeEnabled ? [MEME_TOOL_SPEC] : []), ...(options.currentUser === undefined ? [] : [MEMORY_WRITE_SPEC])], candidates, imageRequests, viewedImages,
+    specs: [...fishing.specs,...(crossPlans?.specs??[]), ...(options.roomId?[{type:'function',name:'media_view',description:'按需查看当前群消息中的实际图片或图片表情包。id来自群上下文的media.id或replyTo.media.id。引用指向原图，不是新发了一张图。需要小字或细节时可用detail=true或crop=[x,y,width,height]（0至1比例）看局部；未知图片不猜测。',inputSchema:{type:'object',properties:{id:{type:'string'},detail:{type:'boolean'},crop:{type:'array',items:{type:'number',minimum:0,maximum:1},minItems:4,maxItems:4}},required:['id'],additionalProperties:false}}]:[]), ...specs.map(spec=>spec.name==='character_scene' && imageConfig ? {...spec,description:spec.description+' 当前已启用异步生图：愿意分享且没有合适照片时用allowGeneration=true，并附scene画面描述、caption配文；优先素材，后台生成不阻塞文字。杂货店的收银台、货架通道、杯子区、门面有固定店景参考，会返回sceneReferences；可用sceneReferenceId明确选择，或在scene说明区域、时段后自动匹配。返回generation_proposed后在状态imageRequestId确认。'} : spec), ...(memeEnabled ? [MEME_TOOL_SPEC] : []), ...(options.currentUser === undefined ? [] : [MEMORY_WRITE_SPEC])], candidates, imageRequests, viewedImages,
     get crossDeliveries(){return crossPlans?.plans;},
     recalledRoomContext, recalledMemory: recalledMemory.records, recognizedMedia, fishingEvidence: fishing.evidence,
     get forgotten() { return forgotten; },
@@ -210,29 +219,54 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
           roomHistory=snapshot;
         }
         const memory = createMemoryStore(accountId, options.memoryRoot,options.person);
-        const state = memory.load();
-        const forgotten = state.forgotten ?? [];
+        const before=memory.view?.snapshot();
         const config = memoryEmbeddingConfig(options.directory);
         let semantic;
-        try { semantic = await memory.semantic(peerId, options.after, options.directory).search(args.query, { config, signal: options.signal, force: true }); }
+        try { if (!args.at) semantic = await memory.semantic(peerId, options.after, options.directory).search(args.query, { config, signal: options.signal, force: true, historical }); }
         catch { semantic = { status: 'lexical_fallback', hits: [] }; }
-        const publicContext=cross&&chatContext&&!options.roomId?cross.publicContext({context:chatContext,query:args.query,room:args.room}):undefined;
-        const scopes:MemoryScope[]=cross&&chatContext&&!options.roomId?cross.sharedGroups(chatContext).map(row=>row.scope):[];
+        const state=memory.load(),forgotten=state.forgotten??[];
+        const guard=memory.view?.snapshot();
+        const mask = memory.exclusions(historical || !!args.at, state);
+        if (roomHistory) roomHistory.messages = roomHistory.messages.filter(row =>
+          mask.message(row) && (!args.at || row.at <= Date.parse(args.at)));
+        if(guard){
+          if(before?.version!==guard.version)semantic={status:'lexical_fallback',hits:[]};
+          recalledMemory.align(guard.version);
+          if(roomHistory)roomHistory.messages=roomHistory.messages.filter(m=>guard.message(m)&&(!args.at||m.at<=Date.parse(args.at)));
+        }
+        const publicContext=!args.at&&!guard&&cross&&chatContext&&!options.roomId?cross.publicContext({context:chatContext,query:args.query,room:args.room}):undefined;
+        const scopes:MemoryScope[]=!guard&&cross&&chatContext&&!options.roomId?cross.sharedGroups(chatContext).map(row=>row.scope):[];
         const messages = createConversationStore(accountId, peerId, options.directory).search(args.query, 'companion')
+          .filter(row => row.seq > (options.after ?? 0) && mask.message(row) && !placeholder(row.text)
+            && (!guard || guard.message(row)) && (!args.at || row.at <= Date.parse(args.at)))
           .map(row => {
             const text = redactForgotten(row.text, forgotten, row.at);
             return { ...row, text, ...(text !== row.text ? { payload: undefined } : {}) };
           });
         for (const row of messages) recalledSourceIds.add(row.id);
-        for (const doc of semantic?.hits ?? []) for (const id of doc.sourceIds) recalledSourceIds.add(id);
-        return recalledMemory.capture(args.query, { semantic,roomHistory,publicContext, facts: args.at || historical ? memory.factContext.store.search({ scopes: [memory.factContext.scope, ...scopes], query: args.query, at: args.at, includeHistory: historical, limit: 8 }) : memory.recallFacts(args.query,scopes),
-          events: memory.recallEvents(args.query,historical).map(event => ({ ...event, ...(historical ? { history: memory.events.history(event.id, memory.factContext.scope) } : {}) })),
-          notes: memory.recall(args.query).filter(note => note.kind !== 'task'),
-          ownLife: memory.life.recall(args.query,memory.dir),
-          handoff: rankMemories(state.handoff ? [{ id: 'handoff', kind: 'task', text: state.handoff }] : [], args.query)
+        for (const doc of args.at ? [] : semantic?.hits ?? []) for (const id of doc.sourceIds) recalledSourceIds.add(id);
+        const snapshot=memory.view?.lookup({scope:memory.factContext.scope,subject:memory.factContext.ownSubject,
+          persona:'ruanruan',query:args.query,purpose:args.at?'history':'current',at:args.at});
+        if(guard&&snapshot?.version!==guard.version)throw Error('Memory changed during recall');
+        const events = snapshot && args.at ? snapshot.events
+          : memory.recallEvents(args.query, historical || !!args.at).flatMap(event => {
+            if (!args.at && (guard || !historical)) return [event];
+            const history = memory.events.timeline(event.id, memory.factContext.scope);
+            if (!args.at) return [{ ...event, history }];
+            const past = history.find(row => row.recordedAt <= Date.parse(args.at));
+            return past ? [past] : [];
+          });
+        return recalledMemory.capture(args.query, { semantic:args.at?undefined:semantic,roomHistory,publicContext,
+          ...(snapshot?{unresolved:snapshot.pending,version:snapshot.version}:{}),
+          facts: snapshot && args.at ? snapshot.facts : args.at || historical ? memory.factContext.store.citedAt({ scopes: [memory.factContext.scope, ...scopes], query: args.query, at: args.at, includeHistory: !args.at && historical, limit: 8 })
+            .filter(f => f.status !== 'retracted') : memory.recallFacts(args.query,scopes),
+          events,
+          notes: args.at?[]:memory.recall(args.query).filter(note => note.kind !== 'task' && (note.kind !== 'fact' || note.id !== note.factRecordId)),
+          ownLife: args.at || guard?.restricted?[]:memory.life.recall(args.query,memory.dir),
+          handoff: args.at || guard?.restricted?[]:rankMemories(state.handoff ? [{ id: 'handoff', kind: 'task', text: state.handoff }] : [], args.query)
             .slice(0, 1).map(row => ({ text: row.text.slice(0, 4000), source: 'saved_summary', delivery: 'legacy_not_verified' })),
-          history: memory.searchHistory(args.query),
-          messages: messages.map(row => ({ id: row.id, at: row.at, direction: row.direction, text: row.text.slice(0, 4500), payload: row.payload })) });
+          history: args.at || guard?.restricted?[]:memory.searchHistory(args.query),
+          messages: messages.map(row => ({ id: row.id, at: row.at, direction: row.direction, text: row.text.slice(0, 4500), payload: guard?undefined:row.payload })) });
       }
       if (name === 'character_scene') {
         if (args.kind !== undefined && !['image', 'video'].includes(args.kind)) throw new Error('不支持的素材类型');
@@ -250,7 +284,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
           { referenceId: args.sceneReferenceId, size: imageConfig?.size }, options.mediaRoot);
         const reference = args.sceneReferenceId || referenceQuery.trim() ? references[0] : undefined;
         const sceneReferences = references.map(describeSceneReference);
-        const found = searchMedia(args.query, accountId, { kind: args.kind, selection: args.selection, sceneReferenceId: reference?.reference_id,
+        const found = searchMedia(args.query, accountId, { strict, kind: args.kind, selection: args.selection, sceneReferenceId: reference?.reference_id,
           allowRepeat: !!args.replayAssetId, assetId: args.replayAssetId }, options.mediaRoot, options.directory);
         candidates.push(...found.candidates);
         if (args.allowGeneration && imageConfig && !found.candidates.length && !imageRequests.length
@@ -260,12 +294,18 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
           if(!imageGenerationAvailable(imageConfig,options.directory))return {status:'generation_unavailable',instruction:'这次不能添加新画面，不承诺马上发图，可继续当前聊天。'};
           if(typeof args.scene!=='string'||!args.scene.trim()||args.scene.length>600
             ||typeof args.caption!=='string'||args.caption.length>120)throw Error('生成图片需要简短场景与配文');
-          try{await prepareImageReferences(options.mediaRoot??MEDIA_ROOT,{accountId,directory:options.directory});}
+          let plan:ReturnType<typeof photoPlan>;
+          try{
+            if(strict)plan=photoPlan({accountId,directory:proofDirectory,mediaRoot:options.mediaRoot,
+              captureMoment:args.captureMoment,recreatedAt:args.recreatedAt},args.scene);
+            else await prepareImageReferences(options.mediaRoot??MEDIA_ROOT,{accountId,directory:options.directory});
+          }
           catch{return {status:'generation_unavailable',instruction:'历史人物照片参考当前不可用，不承诺发图；可以继续当前聊天。'};}
           const request={id:randomUUID(),query:args.query,scene:args.scene,caption:args.caption,
+            ...(plan?{proof:plan.proof,recreatedAt:args.recreatedAt}:{}),
             captureMoment:args.captureMoment??'now',cameraMode:args.cameraMode??'auto',
             ...(reference ? { sceneReferenceId: reference.reference_id } : {})};imageRequests.push(request);
-          const appearanceMemory=request.captureMoment==='recreated'?[]:appearanceSources({accountId,peerId,directory:options.directory??DATA_DIR,
+          const appearanceMemory=plan?plan.sources:request.captureMoment==='recreated'?[]:appearanceSources({accountId,peerId,directory:options.directory??DATA_DIR,
             memoryRoot:options.memoryRoot,person:options.person}).slice(0,8);
           return {status:'generation_proposed',requestId:request.id,scene:request.scene,
             ...(appearanceMemory.length?{appearanceMemory,appearanceInstruction:'现拍按记忆中已生效的本人发色和发型接续，计划与别人造型不算变化；后台会重新读取记忆并选择匹配参考，不因旧照或默认设定回退。'}:{}),

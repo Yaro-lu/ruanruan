@@ -124,3 +124,20 @@ test('a superseded image draft rejoins the same speaker’s complete batch witho
   assert.equal(messageBatchDelay(queue[1],2000),1800);
   assert.equal(messageBatchDelay(queue[0],2000),1200);
 });
+
+test('ready direct room interaction precedes fresh ambient messages without starvation or same actor reordering',()=>{
+  const make=(actorId:string,participation:'direct'|'ambient',receivedAt:number)=>({
+    fromUserId:'room',userText:'x',contextToken:'token',receivedAt,profileHint:'companion' as const,
+    chatContext:{kind:'group' as const,conversationId:'r',conversationName:'R',actorId,actorName:actorId,participation}});
+  const first=make('a','ambient',1000), direct=make('b','direct',2000);
+  const q=[first,direct];
+  assert.equal(nextChatBatchIndex(q,undefined,3999),0);
+  assert.equal(nextChatBatchIndex(q,undefined,4000),1);
+  assert.equal(nextChatBatchIndex(q,undefined,34000),0);
+  assert.equal(nextChatBatchIndex(q,r=>r===first,4500),0);
+  assert.equal(nextChatBatchIndex([first,make('a','direct',2000)],undefined,4000),0);
+  const merged=new Map<string,typeof q>();
+  enqueueChatMessage(merged,'r',first,1000);
+  enqueueChatMessage(merged,'r',make('a','direct',2000),2000);
+  assert.equal(merged.get('r')![0].chatContext.participation,'direct');
+});

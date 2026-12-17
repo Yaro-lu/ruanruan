@@ -9,6 +9,7 @@ import { transcribeAudioDetailed, voiceInterpretationContext, type VoiceTranscri
 import {
   extractAudioForTranscription as defaultExtractAudioForTranscription,
   extractVideoPreviewImage as defaultExtractVideoPreviewImage,
+  extractVideoFrames,
   probeMedia as defaultProbeMedia,
   transcribeAudio as defaultTranscribeAudio,
   type MediaProbeResult,
@@ -20,6 +21,7 @@ export interface SupportedMedia {
   kind: SupportedMediaKind;
   item: MessageItem;
   localPath?: string;
+  coverOnly?: boolean;
   sourceId?: string;
   durationSeconds?: number;
   transcript?: VoiceTranscript;
@@ -216,9 +218,17 @@ async function prepareVideoForCodex(
 
     if (probe.hasVideo) {
       try {
-        const previewPath = await deps.extractVideoPreviewImage(mediaPath);
-        prepared.tempFiles.push(previewPath);
-        prepared.imagePaths.push(previewPath);
+        const frames = deps.extractVideoPreviewImage === defaultExtractVideoPreviewImage
+          ? await extractVideoFrames(mediaPath, probe.durationSeconds) : [];
+        if (frames.length) {
+          prepared.tempFiles.push(...frames);
+          prepared.imagePaths.push(...frames);
+          prepared.promptFragments.push(`附图为同一段视频按时间顺序抽取的 ${frames.length} 帧。仅依据可见变化和可靠语音理解内容。`);
+        } else {
+          const previewPath = await deps.extractVideoPreviewImage(mediaPath);
+          prepared.tempFiles.push(previewPath);
+          prepared.imagePaths.push(previewPath);
+        }
       } catch (error) {
         logger.warn('Failed to extract video preview image', {
           error: error instanceof Error ? error.message : String(error),
@@ -274,6 +284,16 @@ export async function prepareMediaForCodex(
   };
   if (media.localPath) resolvedDeps.downloadBinaryMediaToTemp = async () => localCopy();
 
+  if (media.kind === 'video' && media.coverOnly) {
+    const prepared = createPreparedMedia('video', '只按可见封面回应。');
+    prepared.promptFragments.push('只取得视频封面，原片和声音未取得。仅能描述静态封面，不能推断动作、变化或对话，也不能声称看过整段视频。');
+    if (media.localPath) {
+      const cover = localCopy();
+      prepared.tempFiles.push(cover);
+      prepared.imagePaths.push(cover);
+    }
+    return prepared;
+  }
   if (media.kind === 'image') {
     const prepared = createPreparedMedia('image', '请分析这张图片');
     const imagePath = media.localPath ? localCopy() : await resolvedDeps.downloadImageToTemp?.(media.item);

@@ -33,6 +33,7 @@ export function enqueueChatMessage<T extends ChatMessage>(
     const media=[...mediaItems(previous.media),...mediaItems(message.media)];
     if(media.length)previous.media=(media.length===1?media[0]:media) as T['media'];
     previous.contextToken = message.contextToken || previous.contextToken;
+    if (message.chatContext?.participation==='direct') previous.chatContext=message.chatContext;
     previous.receivedAt = now;
     previous.messageIds = [...(previous.messageIds ?? []), ...(message.messageIds ?? [])];
   } else current.push({ ...message, receivedAt: now });
@@ -74,6 +75,17 @@ export function nextChatBatchIndex<T extends ChatMessage>(queue:T[],eligible:(me
     const due=row.receivedAt===undefined?0:row.receivedAt+windowFor(row);
     if(due<deadline){selected=index;deadline=due;}
   });
+  // Only prioritize ready users in the same room. Respect the silence
+  // deadline, per-actor order and a 30s cap on ambient deferral.
+  const head=queue[selected];
+  if (head?.chatContext?.kind==='group' && head.chatContext.participation==='ambient'
+      && head.profileHint==='companion' && deadline<=now && now-deadline<30_000) {
+    const direct=queue.findIndex((row,index)=>row.profileHint==='companion' &&
+      row.chatContext?.kind==='group' && row.chatContext.conversationId===head.chatContext?.conversationId &&
+      row.chatContext.participation==='direct' && eligible(row) && !messageBatchDelay(row,now) &&
+      !queue.slice(0,index).some(earlier=>sameChatActor(earlier,row)));
+    if (direct>=0) return direct;
+  }
   return selected;
 }
 

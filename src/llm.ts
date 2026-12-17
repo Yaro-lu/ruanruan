@@ -51,7 +51,7 @@ const apiEndpoint = (id: string) => ({ llmProvider: id, modelProvider: `wcb_${id
 export function withChatLlm(options: CodexRunOptions, directory = DATA_DIR): CodexRunOptions {
   // A durable job pins its target. Changing the active selector must not move
   // an already-running foreground generation to another supplier.
-  if (options.llmProvider) return options;
+  if (options.llmProvider || options.dialogueRoute?.native === 'codex') return options;
   if (options.profile === 'work') return options;
   const config = readLlmConfiguration(directory);
   const scope = config.scope ?? 'foreground';

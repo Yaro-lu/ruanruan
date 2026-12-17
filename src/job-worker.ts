@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR } from './constants.js';
 import { createLifeStore, LIFE_REQUEST_MS } from './character-life.js';
-import { readJob, writeStatus, jobDir, stopRequested, pendingInput, hasUnconsumedChatInput, requestUiPreflight, clearUiPreflight, type JobStatus } from './jobs.js';
+import { readJob, writeStatus, writeFinalStatus, jobDir, stopRequested, pendingInput, hasUnconsumedChatInput, uiPreflightSchedule, clearUiPreflight, type JobStatus } from './jobs.js';
 import { createConversationStore } from './conversation.js';
 import { createMemoryStore, createWorkMemoryStore } from './memory.js';
 import { runConversationTurn } from './chat-retry.js';
@@ -20,6 +20,7 @@ const controller = new AbortController();
 let phase = '正在启动';
 let threadId = job.session.threadId;
 let executionStarted = false;
+const preflight=uiPreflightSchedule(job);
 const acceptedInputIds: string[] = [];
 const attemptedInputIds = new Set<string>();
 const report = () => writeStatus(id, { state: 'running', phase, updatedAt: Date.now(), threadId, executionStarted, session: job.session, acceptedInputIds });
@@ -64,6 +65,7 @@ try {
     if (stopRequested(id)) controller.abort();
     progress('正在分析任务');
     result = await runConversationTurn({ ...job.options, timeoutMs: 0, signal: controller.signal,
+      ...(job.options.requestTurn?{requestAttempt:id}:{}),
       idleTimeoutMs: job.options.profile === 'work' ? 180000 : undefined,
       isSuperseded: ids => hasUnconsumedChatInput(job, ids),
       nextInput: job.options.profile === 'companion' ? () => pendingInput(id, attemptedInputIds) : undefined,
@@ -75,8 +77,8 @@ try {
       onEvent: (event: any) => {
         appendFileSync(join(jobDir(id), 'events.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
         if (event.type === 'thread.started') { threadId = event.thread_id; report(); }
-        if (event.type === 'chat.generation' && event.phase === 'started') {
-          try { requestUiPreflight(job); }
+        if(!controller.signal.aborted) {
+          try { preflight(event); }
           catch (error) { logger.warn('Optional desktop preflight hint unavailable', {error: String(error)}); }
         }
         if (event.type === 'chat.reply_decision') progress(event.phase === 'started' ? '正在判断是否接话'
@@ -100,11 +102,11 @@ try {
   const status: JobStatus = { state: controller.signal.aborted ? 'stopped' : result.error ? 'failed' : 'completed',
     phase: controller.signal.aborted ? '任务已停止' : result.error ? '任务失败' : '任务完成',
     updatedAt: Date.now(), result, session: job.session, threadId: result.threadId ?? threadId, executionStarted, acceptedInputIds };
-  clearInterval(heartbeat); writeStatus(id, status);
+  clearInterval(heartbeat); writeFinalStatus(job, status);
 } catch (error) {
   clearInterval(heartbeat);
   finishRoute(job.session, job.routing, undefined, true, controller.signal.aborted);
-  writeStatus(id, { state: 'failed', phase: '任务失败', updatedAt: Date.now(), threadId, session: job.session, acceptedInputIds,
+  writeFinalStatus(job, { state: 'failed', phase: '任务失败', updatedAt: Date.now(), threadId, session: job.session, acceptedInputIds,
     result: { replyText: '', commands: [], fileChanges: [], error: String(error) } });
 } finally {
   try { clearUiPreflight(id); }

@@ -9,7 +9,7 @@ export function tokenUsage(value:any):TokenUsage {
   if(!value||typeof value!=='object')return {};
   return {
     inputTokens:count(value.inputTokens??value.input_tokens??value.prompt_tokens),
-    cachedInputTokens:count(value.cachedInputTokens??value.input_tokens_details?.cached_tokens??value.prompt_tokens_details?.cached_tokens),
+    cachedInputTokens:count(value.cachedInputTokens??value.input_tokens_details?.cached_tokens??value.prompt_tokens_details?.cached_tokens??value.prompt_cache_hit_tokens),
     cacheWriteInputTokens:count(value.cacheWriteInputTokens??value.cache_creation_input_tokens),
     outputTokens:count(value.outputTokens??value.output_tokens??value.completion_tokens),
     reasoningOutputTokens:count(value.reasoningOutputTokens??value.output_tokens_details?.reasoning_tokens??value.completion_tokens_details?.reasoning_tokens),

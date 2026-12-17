@@ -167,7 +167,8 @@ test('the current persona retains perspective, group voice and scene tool guidan
   assert.match(persona.instructions, /视角锁定/);
   assert.match(persona.instructions, /群聊/);
   assert.match(persona.instructions, /character_scene/);
-  assert.match(persona.characterFacts!, /月薪6000元/);
+  assert.match(persona.characterFacts!, /阮阮，21岁，女/);
+  assert.doesNotMatch(persona.characterFacts!, /月薪6000元|每月15日发薪|一面墙/);
   assert.doesNotMatch(persona.characterFacts!, /<<<RUANRUAN_STATE>>>|我看你才像AI/);
 });
 
