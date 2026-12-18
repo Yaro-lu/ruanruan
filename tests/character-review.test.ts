@@ -854,3 +854,26 @@ test('fixed review protocol precedes dynamic evidence and original fact pointers
   });
   assert.equal(result.characterReview?.status,'approved');
 });
+
+test('group reviewer and repair apply the same identity boundary to a loaded rhetorical question',async()=>{
+  const {memory,options}=fixture('implicit-group-role');
+  const room=crossPlan('group-role','').targetContext!;
+  options.conversation!.roomId=room.roomId;
+  options.prompt='刚换了个模型';
+  options.turnFacts={timeMode:'enforce',now:'2026-12-18 11:15:00',timezone:'Asia/Shanghai',notes:[],recent:[],state:{},room};
+  const quote='那换完我是不是就听话了？';
+  let calls=0;
+  const result=await reviewCharacterReply(options,response(quote),memory,async call=>{
+    calls++;
+    if(calls===2){
+      assert.match(call.developerInstructions!,/性格变化/);
+      return response('你就这么想让我听话啊\n<<<RUANRUAN_STATE>>>{}');
+    }
+    assert.match(call.baseInstructions!,/反问把模型更换/);
+    return response(calls===1?JSON.stringify({verdict:'revise',issues:['后台预设'],
+      roleConflicts:[{quote,kind:'backstage_narration'}]}):'{"verdict":"pass","issues":[]}');
+  });
+  assert.equal(calls,3);
+  assert.equal(result.replyText,'你就这么想让我听话啊');
+  assert(hasCharacterApproval(result));
+});

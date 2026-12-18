@@ -23,11 +23,11 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
   const pending = new Map<number, { method:string; resolve: (result: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const events: string[] = [];
   const tools = options.conversation && options.profile !== 'work' && options.profile !== 'consolidation' ? createWechatTools(options.conversation.accountId, options.conversation.peerId,
-    options.profile === 'companion' ? { currentUser: options.currentUser ?? options.prompt,
+    options.profile === 'companion' ? { turnClock:options.turnFacts?.timeMode?options.turnFacts.now:undefined, currentUser: options.currentUser ?? options.prompt,
       after: options.conversation.after, person:options.conversation.person,roomId:options.conversation.roomId,roomContext:options.roomContext, signal: options.signal,
       messageIds: options.conversation.messageIds, messageId: options.conversation.messageIds?.at(-1) } : {}) : undefined;
   let sequence = 0;
-  let toolCalls = 0;
+  let toolCalls = 0, memoryChanged=false;
   let threadId = options.threadId;
   let pendingTitle: string | undefined;
   let turnId: string | undefined;
@@ -99,7 +99,7 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
         raw:usageEvents,observedCalls:usageEvents.length}}:{}),
       toolCalls, mediaCandidates: tools?.candidates, imageRequests: tools?.imageRequests, observedImages:tools?.viewedImages,
       recognizedMedia: tools?.recognizedMedia,
-      memoryForgotten: tools?.forgotten,
+      memoryForgotten: tools?.forgotten, ...(memoryChanged?{memoryChanged:true}:{}),
       recalledRoomContext: tools?.recalledRoomContext,
       recalledMemory: tools?.recalledMemory,
       fishingEvidence: tools?.fishingEvidence,
@@ -167,6 +167,8 @@ export async function runAppServerCodex(options: CodexRunOptions, socket: string
         }
         toolCalls++;
         void tools.call(message.params.tool, message.params.arguments).then(value => {
+          if(options.turnFacts?.timeMode && message.params.tool==='memory_update' &&
+            ((value as any)?.saved===true || (value as any)?.removed===true))memoryChanged=true;
           if (!finished) send({ id: message.id, result: { success: true, contentItems: (value as any)?.contentItems??[{ type: 'inputText', text: JSON.stringify(value) }] } });
         }, error => {
           if (!finished) send({ id: message.id, result: { success: false, contentItems: [{ type: 'inputText', text: `微信工具未完成：${error instanceof Error ? error.message.slice(0, 200) : '参数或本地读取失败'}。请根据原因调整，不要声称操作成功。` }] } });

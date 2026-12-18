@@ -1,5 +1,7 @@
+import { idleChecks } from './consolidation-watch.js';
+import { scheduleBatch } from './consolidation-policy.js';
 import { createIndexPressure } from './memory-io.js';
-import { currentMemory } from './memory-delivery.js';
+import { currentMemory,withMemoryCheck } from './memory-delivery.js';
 import {prepareDelivery} from './desktop/request-delivery.js';
 import { createProactiveRuntime } from './proactive-runtime.js';
 import {verifiedAsset} from './media-catalog.js';
@@ -58,7 +60,7 @@ import {retainRuntimeFailure} from './runtime-notice.js';
 import { resolveCharacterMedia } from './character-media.js';
 import { currentDialogueProvider } from './dialogue-router.js';
 import { selectedChatLlm } from './llm.js';
-import { fishingMemoryPolicy } from './fishing.js';
+import { fishingMemoryPolicy, isFishingRoom } from './fishing.js';
 import { deploymentHeld } from './desktop/deployment-hold.js';
 import {deliverCrossConversation} from './cross-delivery.js';
 
@@ -87,11 +89,11 @@ const watching = new Set<string>();
 const preparationStops = new Set<string>();
 const queuedDrains = new Map<string, ReturnType<typeof setTimeout>>();
 const idleCompactions = new Map<string, ReturnType<typeof setTimeout>>();
-const idleMemories = new Map<string, ReturnType<typeof setTimeout>>();
+const idleMemories = new Map<string, { timer: ReturnType<typeof setTimeout>; due: number }>();
 let indexQueue: ReturnType<typeof createMemoryIndexQueue> | undefined;
 function cancelMemory(accountId: string, session: Session) {
   indexQueue?.interrupt();
-  clearTimeout(idleMemories.get(accountId)); idleMemories.delete(accountId);
+  clearTimeout(idleMemories.get(accountId)?.timer); idleMemories.delete(accountId);
   if (session.backgroundJobId) requestStop(session.backgroundJobId);
 }
 function cancelIdleCompaction(accountId: string) {
@@ -334,6 +336,10 @@ export async function handleMessage(
   const contextToken = msg.context_token || session.jobContextToken || '';
   cancelIdleCompaction(account.accountId);
   cancelMemory(account.accountId, session);
+  // A command, empty attachment or preparation failure may have no foreground
+  // watcher to re-arm the deferred batch. Recheck busy state at wakeup.
+  if (account.transport === 'desktop' && profile === 'companion' && !isFishingRoom(account.accountId, msg.chatContext?.conversationId))
+    scheduleMemory(account, session, sessionStore, config);
   const fromUserId = msg.from_user_id;
   try { if (account.transport === 'ilink') {
     const { cacheNewsContext, resumePendingNews } = await import(new URL('./control/news-context.js', import.meta.url).href);
@@ -792,23 +798,53 @@ function scheduleIdleCompaction(
 }
 
 function scheduleMemory(account: ChannelAccount, session: Session, store: ReturnType<typeof createSessionStore>, config: ReturnType<typeof loadConfig>, delay = CONSOLIDATION_IDLE_MS) {
-  clearTimeout(idleMemories.get(account.accountId));
   if (account.entryRole === 'control') return;
-  if(account.transport==='desktop'&&readSleepStatus().sleeping)return;
   if (!process.env.WCB_CODEX_RUNTIME_SOCKET || (account.entryRole!=='character'&&![5, 6].includes(session.companionVersion ?? 0))) return;
-  idleMemories.set(account.accountId, setTimeout(() => {
+  const desktop = account.transport === 'desktop' && !isFishingRoom(account.accountId, session.chatContext?.conversationId);
+  const old = idleMemories.get(account.accountId);
+  const due = Date.now() + delay;
+  // Passive group traffic must not keep moving an earlier wakeup forward.
+  // Real foreground turns still cancel the timer and interrupt running jobs.
+  if (desktop && old && old.due <= due) return;
+  clearTimeout(old?.timer);
+  const retry = (ms = CONSOLIDATION_IDLE_MS) => scheduleMemory(account, session, store, config, ms);
+  const timer = setTimeout(() => {
     idleMemories.delete(account.accountId);
-    if(account.transport==='desktop'&&readSleepStatus().sleeping)return;
-    if ((desktopDeployHeld() || proactiveBusy()) || session.activeJobId || session.workJobId || session.backgroundJobId || session.queuePaused || queuedMessages.get(account.accountId)?.length) return;
+    if (account.transport==='desktop') {
+      const sleep = readSleepStatus();
+      if (sleep.sleeping) {
+        if (desktop) retry(Math.min(CONSOLIDATION_INTERVAL_MS, Math.max(1000, sleep.end - Date.now())));
+        return;
+      }
+    }
+    if (desktopDeployHeld() || proactiveBusy() || session.state === 'processing' || session.activeJobId || session.workJobId || session.backgroundJobId || session.queuePaused || queuedMessages.get(account.accountId)?.length) {
+      if (desktop) retry();
+      return;
+    }
     const peer = session.jobFromUserId ?? account.userId;
     if (!peer) return;
     if(revisionSettings(account.accountId,DATA_DIR)?.readOnly)return;
-    const remaining = (createMemoryStore(account.accountId,undefined,account.person).continuity.meta().attempted ?? 0) + CONSOLIDATION_INTERVAL_MS - Date.now();
+    const idleMemory=createMemoryStore(account.accountId,undefined,account.person);
+    const maintenance=desktop ? idleChecks(idleMemory,peer,Date.now()) : undefined;
+    const remaining = (idleMemory.continuity.meta().attempted ?? 0) + CONSOLIDATION_INTERVAL_MS - Date.now();
     if (remaining > 0) { scheduleMemory(account, session, store, config, remaining + 50); return; }
     if(!revisionSettings(account.accountId,DATA_DIR)?.forward)ensureConsolidationBackfill(account.accountId,peer,{person:account.person,after:session.conversationAfter});
-    const batch = pendingConsolidation(account.accountId, peer, session.conversationAfter,Date.now(),{person:account.person});
-    if (!batch) return;
+    let batch: ReturnType<typeof pendingConsolidation>;
+    try { batch=pendingConsolidation(account.accountId,peer,session.conversationAfter,Date.now(),{person:account.person}); }
+    catch(error) {
+      logger.warn('Memory consolidation postponed',{error:String(error)});
+      retry(CONSOLIDATION_INTERVAL_MS);
+      return;
+    }
+    if (!batch) { if(maintenance) retry(maintenance); return; }
     if (!batch.messages.length && !batch.summary) { scheduleMemory(account, session, store, config); return; }
+    const plan = desktop && !isFishingRoom(account.accountId, batch.roomId) ? scheduleBatch(batch, Date.now()) : undefined;
+    if (plan?.wait) {
+      // Only schedule a re-read. No cursor, attempted timestamp, model call or saved payload.
+      retry(plan.wait);
+      return;
+    }
+    if (plan?.reason) batch.trigger = plan.reason;
     const options = consolidationOptions(batch, account.accountId, { cwd: join(DATA_DIR, 'chat-workspace'),
       ...LIFE_PROFILE });
     const job = createJob({ accountId: account.accountId, kind: 'consolidate', consolidation: batch,
@@ -817,7 +853,9 @@ function scheduleMemory(account: ChannelAccount, session: Session, store: Return
     session.backgroundJobId = job.id; store.save(account.accountId, session);
     try { launchJob(job); } catch (error) { logger.warn('Memory job launch failed', { error: String(error) }); }
     void watchMemory(job.id, account, session, store, config);
-  }, delay));
+  }, delay);
+  timer.unref();
+  idleMemories.set(account.accountId, { timer, due });
 }
 
 async function watchMemory(id: string, account: ChannelAccount, session: Session, store: ReturnType<typeof createSessionStore>, config: ReturnType<typeof loadConfig>) {
@@ -833,6 +871,17 @@ async function watchMemory(id: string, account: ChannelAccount, session: Session
           && !session.activeJobId && !session.workJobId && !queuedMessages.get(account.accountId)?.length
           && session.state !== 'processing' && (session.lastInputAt ?? 0) <= job.createdAt
           && job.session.conversationAfter === session.conversationAfter;
+        if (job.consolidation) {
+          const batch = job.consolidation, usage = status.result;
+          logger.info('Memory consolidation usage', {
+            id, state: status.state, model: job.options?.model,
+            trigger: batch.trigger ?? (batch.retry ? 'retry' : batch.summary ? 'summary' : batch.backfill ? 'backfill' : 'normal'),
+            messages: batch.messages.length, facts: batch.candidateFacts?.length, events: batch.candidateEvents?.length,
+            promptBytes: Buffer.byteLength(job.options?.prompt ?? ''),
+            inputTokens: usage?.inputTokens, cachedInputTokens: usage?.cachedInputTokens,
+            outputTokens: usage?.outputTokens, reasoningOutputTokens: usage?.reasoningOutputTokens
+          });
+        }
         if (job.life) {
           committed = createLifeStore().settle(job.life, status.result ?? { replyText: '', commands: [], fileChanges: [] }, canCommit);
           logger.info('Character life heartbeat finished', { id, committed, model: job.options?.model,
@@ -978,7 +1027,7 @@ export async function watchJob(
           if (selected.asset.kind === 'image') attachments.images.push(selectedPath); else videos.push(selectedPath);
         }
         const binding=s.result?.memoryBinding;
-        if(binding && (!currentMemory(binding)|| (account.transport==='desktop' && !requestTurn?.memory)))
+        if(binding && (!currentMemory(binding)|| (account.transport==='desktop' && !requestTurn?.memory && (!binding.local || binding.local.revision || requestTurn))))
           throw Error('Memory authorization unavailable');
         const reply = planChatReply(attachments.text, allowBurst);
         if(requestTurn&&!modeChanged)acknowledgeDraft(requestTurn,id,s.result?.answerCoverage,reply.messages,
@@ -1000,7 +1049,7 @@ export async function watchJob(
           journal.since(beforeDelivery,100).filter(row=>row.direction==='out');
         deliveryProgress=()=>sentForTurn().map(row=>row.text);
         try {
-        if (!modeChanged) await sender.inThread(s.result?.error ? undefined : s.result?.threadId, async () => {
+        if (!modeChanged) await withMemoryCheck(guarded?undefined:binding,()=>sender.inThread(s.result?.error ? undefined : s.result?.threadId, async () => {
         if (attachments.images.length || videos.length) {
           const delivery = await deliverAlbumReply({ directory: jobDir(id), guarded, images: attachments.images, texts: reply.messages.filter(message => message.trim()),
             videos,
@@ -1025,7 +1074,7 @@ export async function watchJob(
           if (delivery.interrupted) retainDeliveryContext(session,deliveryProgress!(),confirmedOnly);
         }
         }, s.result?.error ? 'control' : job.options?.profile === 'work' ? 'work' : 'companion',
-          fishingMemoryPolicy(job.options));
+          fishingMemoryPolicy(job.options)));
         // Cross-conversation choices share the review, but use destination
         // journals and receipts. A failed transfer does not discard this reply.
         if(!modeChanged&&job.options?.profile==='companion'&&!s.result?.error) {

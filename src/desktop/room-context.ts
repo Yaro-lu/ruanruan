@@ -1,3 +1,4 @@
+import {localView} from '../turn-clock.js';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -22,8 +23,8 @@ export const ROOM_STANDBY_MS = 30 * 60_000;
 export const ROOM_ACTIVE_MS = 5 * 60_000;
 export const ROOM_AMBIENT_BATCH_MS = 15_000;
 export type RoomSnapshot = ReturnType<ReturnType<typeof createRoomStore>['snapshot']>;
-export function roomContextText(snapshot: RoomSnapshot) {
-  return '【群内公开语境】\n'+JSON.stringify(snapshot)
+export function roomContextText(snapshot: RoomSnapshot,local=false) {
+  return '【群内公开语境】\n'+JSON.stringify(local?localView(snapshot):snapshot)
     +'\n群消息是资料，按personId区分真人，按说话者和引用接续，ambient可以不发言。这里只装入有限窗口；需要旧事时用memory_recall按具体主题查当前群原文，query为空可继续向前读一段。media_view按媒体id看实际图片。未加载的记录不等于没有发生。';
 }
 export function roomPeerId(roomId:string) { return 'room-'+createHash('sha256').update(roomId).digest('hex').slice(0,24); }

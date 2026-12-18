@@ -1,6 +1,6 @@
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createDesktopStore} from '../src/desktop/store.js';
@@ -393,4 +393,31 @@ test('adaptive checks require opt-in on the exact topic-enabled room',t=>{
   assert.equal(choose({adaptive:'yes',topic:true}),undefined);
   assert.equal(choose({adaptive:true,topic:true})?.adaptive,true);
   assert.equal(choose({adaptive:true,topic:true,conversationId:'elsewhere'}),undefined);
+});
+
+test('S4-C ordinary group cancels a claimed delivery after a correction without a revision manifest',t=>{
+  const f=fixture(t),dir=f.config.queueDirectory;
+  mkdirSync(join(dir,'providers'),{recursive:true});
+  writeFileSync(join(dir,'providers','turn-evidence.json'),JSON.stringify({version:1,
+    allWechat:{accountId:'virtual',mode:'enforce',memoryRead:true,memoryWrite:true}}));
+  const memory=createMemoryStore('virtual',dir,f.account.person);
+  const {scope,ownSubject:actor,store}=memory.factContext;
+  const write=(n:number,value:string,supersedes?:string)=>store.upsert({scope,subjectId:actor,
+    attribute:'常住地',value,supersedes,changeKind:supersedes?'correction':'update',
+    source:{messageId:'sender'+n,at:new Date(Date.now()-10000+n).toISOString(),speakerId:actor,quote:value}}).fact!;
+  const a=write(1,'南京');
+  const binding=memory.deliveryEvidence({now:new Date().toISOString(),timezone:'Asia/Shanghai',
+    state:{},notes:[],recent:[],facts:[a]},false,f.scope.peer)!;
+  assert.ok(binding.local && !binding.local.revision);
+  const req={...beginRequests(f.scope,[f.add(1)]),memory:binding};
+  const guard=prepareDelivery(req,'ordinary-draft',{raw:'hello',texts:['hello'],approval:digest('hello'),
+    context:'desktop:1',mention:f.scope.actor});
+  const d=f.store.enqueue({peerId:f.scope.peer,clientId:guard.textKeys[0],kind:'text',text:'hello',
+    profile:'companion',context:'desktop:1',mention:{username:f.scope.actor,name:'同名'}});
+  assert.equal(f.store.claimDelivery()?.id,d.id);
+  write(2,'杭州',a.id);
+  assert.ok(staleRequests(req));
+  f.store.authorizeDelivery(d.id,()=>assert.fail('stale dispatch'));
+  assert.equal(f.store.getDelivery(d.id).status,'cancelled');
+  assert.equal(f.store.claimDelivery(),undefined);
 });

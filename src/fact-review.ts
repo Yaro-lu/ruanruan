@@ -19,15 +19,29 @@ function sourceAt(value:unknown,pointer:string):unknown {
 
 // Missing records and stylistic objections alone cannot trigger a rewrite.
 export function factualDecision<T extends {verdict:'pass'|'revise';issues:string[];conflicts?:unknown;roleConflicts?:unknown}>(
-  decision:T,candidate:string,factBasis:unknown):T {
+  decision:T,candidate:string,factBasis:unknown,invalid?:(reason:'quote'|'path'|'value')=>void):T {
+  const reject=(reason:Parameters<NonNullable<typeof invalid>>[0])=>{invalid?.(reason);return false;};
   if(decision.verdict==='pass')return decision;
   const conflicts=Array.isArray(decision.conflicts)?decision.conflicts.slice(0,6).filter((item:any)=>{
     if(!item||typeof item.quote!=='string'||!item.quote.trim()||item.quote.length>800||!candidate.includes(item.quote)
-      ||typeof item.source!=='string'||typeof item.fact!=='string'||!item.fact.trim()||item.fact.length>1000)return false;
+      ||typeof item.source!=='string'||typeof item.fact!=='string'||!item.fact.trim()||item.fact.length>1000)return reject('quote');
+    if(item.source==='/cal'||item.source.startsWith('/cal/'))return reject('path');
     const source=sourceAt(factBasis,item.source);
-    if(source===undefined||source===null)return false;
+    if(source===undefined||source===null)return reject('path');
+    if(item.source.startsWith('/evidence')) {
+      // Disallow whole objects, technical IDs, stale source lists and nested quoted text.
+      const path=/^\/evidence\/(0|[1-9]\d*)\/(at|day|speaker|speakerName|text|subjectName|value|validFrom|validTo|title|detail|state|scheduledAt)$/.exec(item.source);
+      if(!path || typeof source!=='string')return reject('path');
+      const row = sourceAt(factBasis, '/evidence/' + path[1]) as {kind?:string;state?:string};
+      const fields = row.kind === 'message' ? ['at','day','speaker','speakerName','text']
+        : row.kind === 'fact' ? ['subjectName','value','validFrom','validTo']
+        : row.kind === 'event' ? ['state','title','scheduledAt',...(row.state==='planned'?[]:['detail'])] : [];
+      if (!fields.includes(path[2])) return reject('path');
+      const match=['text','detail','value','title'].includes(path[2])?source.includes(item.fact):source===item.fact;
+      return match||reject('value');
+    }
     if(/^\/images\/\d+$/u.test(item.source))return typeof source==='string'&&!!source.trim();
-    return (typeof source==='string'?source:JSON.stringify(source)).includes(item.fact);
+    return (typeof source==='string'?source:JSON.stringify(source)).includes(item.fact)||reject('value');
   }):[];
   const roleConflicts=Array.isArray(decision.roleConflicts)?decision.roleConflicts.slice(0,3).filter((item:any)=>
     item && ['backstage_narration','internal_protocol'].includes(item.kind)

@@ -27,9 +27,12 @@ export const RECALL_RESULT_LIMIT = 9000;
 const RECALL_TURN_LIMIT = 18000;
 export function boundedRecall<T extends Record<string, any>>(material: T, limit = RECALL_RESULT_LIMIT): T {
   const result = structuredClone(material);
+  // Exact speech survives bulky derived material on a history lookup.
+  // Keep the journal's search ranking and leave the current-facts path alone.
+  const history=result.purpose==='history'&&Array.isArray(result.messages)&&result.messages.some((r:any)=>r.speechUse);
   const lists = [result.history, result.handoff, result.ownLife, result.notes,
-    result.publicContext?.rooms, result.messages, result.roomHistory?.messages,
-    result.semantic?.hits, result.recalled, result.events, result.facts].filter(Array.isArray) as unknown[][];
+    result.publicContext?.rooms, history?undefined:result.messages, result.roomHistory?.messages,
+    result.semantic?.hits, result.recalled, result.events, result.facts, history?result.messages:undefined].filter(Array.isArray) as unknown[][];
   for (const list of lists) {
     while (list.length && JSON.stringify(result).length > limit) { list.pop(); Object.assign(result, { truncated:true }); }
   }

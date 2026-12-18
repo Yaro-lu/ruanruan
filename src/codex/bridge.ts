@@ -83,7 +83,8 @@ export interface GenerationObservation {
 
 export interface CodexRunResult {
   statelessDraft?: boolean;
-  structuredFallback?: 'plain';
+  draftFormatError?: boolean;
+  structuredFallback?: 'plain'|'regenerated';
   answerCoverage?: unknown;
   requestTurn?: import('../desktop/request-ledger.js').RequestTurn;
   stalled?: boolean;
@@ -115,6 +116,7 @@ export interface CodexRunResult {
   capacityRetries?: number;
   acceptedInputIds?: string[];
   memoryForgotten?: boolean;
+  memoryChanged?: boolean;
   imageRequests?: import('../generated-images.js').ImageProposal[];
   mediaCandidates?: CatalogCandidate[];
   taskProgress?: unknown;

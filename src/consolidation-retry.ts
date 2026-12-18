@@ -31,8 +31,8 @@ export function consolidationRetries(directory: string, peer: string) {
       .run(id, peer, section, messageId, JSON.stringify(entry ?? null), error.slice(0, 500), repairable ? 'pending' : 'rejected', Date.now()));
     return id;
   }
-  function pending() {
-    return use(db => db.prepare("SELECT * FROM retries WHERE peer=? AND status='pending' ORDER BY at LIMIT 4").all(peer)
+  function pending(since=0) {
+    return use(db => db.prepare("SELECT * FROM retries WHERE peer=? AND status='pending' AND at>? ORDER BY at LIMIT 4").all(peer,since)
       .map(row => ({ id: String(row.id), section: String(row.section), messageId: String(row.message_id),
         entry: JSON.parse(String(row.entry)), error: String(row.error), attempts: Number(row.attempts) })));
   }

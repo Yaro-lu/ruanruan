@@ -1,3 +1,4 @@
+import type {readCorrections} from './memory-read-corrections.js';
 import { DatabaseSync } from 'node:sqlite';
 import { attributeOf, boundScope, type RevisionPolicy } from './memory-changes.js';
 import { assertRevisions, fingerprint, slotOf, type RevisionDomain } from './memory-revisions.js';
@@ -31,13 +32,22 @@ function snapshot(db:DatabaseSync,scope:string) {
 // text. A stale lexical/vector result must pass this check again after I/O.
 export function createMemoryView(policy:RevisionPolicy,facts:Facts,events:Events,
     forgotten:()=>ForgottenFact[],allowAudit=false,
-    rank?:(query:string,extra:MemoryScope[],limit:number,related:string[])=>ReturnType<Facts['search']>) {
+    rank?:(query:string,extra:MemoryScope[],limit:number,related:string[])=>ReturnType<Facts['search']>,
+    corrections?:(scope:MemoryScope,at:number)=>ReturnType<typeof readCorrections>) {
   const scope=boundScope(policy,policy.scope);
   // Reuse only target hashes within this synchronous lookup. Read the
   // barriers, evidence, timestamps and revision heads afresh on each pass.
   function snapshotAt(at=Date.now(),targets=new Map<string,Map<string,string>>()) {
     const when=new Date(at).toISOString(),blocked=new Set<string>(),excluded=new Set<string>();
     const mask=forgotten();
+    const overlay=corrections?.(policy.scope,at);
+    // Only already-visible, exact targets can gain a corrected start time.
+    const ids=overlay?.edits.targets.filter(id=>id.startsWith('mf_'))??[];
+    const adjusted=new Map<string,ReturnType<Facts['search']>[number]>();
+    if(ids.length&&overlay)for(const raw of facts.forView({scope:policy.scope,ids,includeHistory:true})){
+      const f=overlay.fact(raw);
+      if(f&&f!==raw&&f.status==='active'&&f.sources.every(s=>Date.parse(s.at)<=at))adjusted.set(raw.id,f);
+    }
     const a=read(facts.path,'facts',db=>{
       const state=snapshot(db,scope);
       const pending=new Set(state.pending.filter(x=>x.kind==='conflict').map(x=>x.target));
@@ -50,8 +60,11 @@ export function createMemoryView(policy:RevisionPolicy,facts:Facts,events:Events
         if(!fields)targets.set(subject,fields=new Map());
         let target=fields.get(attribute);
         if(!target)fields.set(attribute,target=slotOf(subject,attributeOf(policy,attribute).key));
-        if(row.status==='forgotten'||row.status==='retracted'||row.assertion==='uncertain'||row.assertion==='reported'||
-          (row.assertion!=='plan' && String(row.valid_from)>when)||
+        const mapped=adjusted.get(String(row.id));
+        const effective=mapped&&mapped.subjectId!==subject
+          ?slotOf(mapped.subjectId,attributeOf(policy,attribute).key):target;
+        if(pending.has(effective)||barriers.has(effective)||row.status==='forgotten'||row.status==='retracted'||row.assertion==='uncertain'||row.assertion==='reported'||
+          (row.assertion!=='plan' && (mapped?.validFrom??String(row.valid_from))>when)||
           (row.valid_to && String(row.valid_to)<=when)||pending.has(target)||barriers.has(target)){
           excluded.add('fact:'+String(row.id));
           if(row.message_id)blocked.add(String(row.message_id));
@@ -74,7 +87,7 @@ export function createMemoryView(policy:RevisionPolicy,facts:Facts,events:Events
     // participant. A speaker change alone must not retire the room's thread.
     const fence=fingerprint([scope,policy.scope.kind==='group'?null:policy.actor,policy.attributes,a.barriers,b.barriers,a.pending,
       [...blocked].sort(),[...excluded].sort(),mask.map(x=>[x.id,x.at,x.marker?.digest])]);
-    const version=fingerprint([fence,a.heads,b.heads]);
+    const version=fingerprint([fence,a.heads,b.heads,...overlay?.stamp??[]]);
     const allows=(id:string)=>!blocked.has(id);
     const clean=(text:string,at=0)=>redactForgotten(text,mask,at)===text;
     const eligible=(doc:{id:string;sourceIds?:string[];text?:string;at?:number})=>
@@ -84,7 +97,7 @@ export function createMemoryView(policy:RevisionPolicy,facts:Facts,events:Events
       return allows(row.id)&&clean(row.text,row.at)&&(!reply||
         ((!reply.sourceId||allows(reply.sourceId))&&(!reply.text||clean(reply.text))));
     };
-    return {fence,version,allows,eligible,clean,message,restricted:!!(blocked.size||mask.length||excluded.size),
+    return {adjusted,fence,version,allows,eligible,clean,message,blocked,restricted:!!(blocked.size||mask.length||excluded.size),
       pending:a.pending};
   }
 
@@ -101,6 +114,10 @@ export function createMemoryView(policy:RevisionPolicy,facts:Facts,events:Events
     const ranked=ranking&&rank?rank(q.query,[],ranking.limit,ranking.related):[];
     const subjectIds=[q.subject],scopeArg={scope:policy.scope,subjectIds};
     const rows=q.purpose==='audit'?[]:facts.forView({...scopeArg,at:instant,query:q.query,limit:128},q.fields);
+    if(q.purpose!=='audit'&&filtered.adjusted.size){
+      const ids=[...filtered.adjusted.values()].filter(f=>f.subjectId===q.subject&&!rows.some(x=>x.id===f.id)).map(f=>f.id);
+      if(ids.length)rows.push(...facts.forView({scope:q.scope,ids,query:q.query,includeHistory:true},q.fields));
+    }
     const values=rows.filter(f=>filtered.eligible({id:'fact:'+f.id,text:f.value,at:Date.parse(f.source.at)}));
     if(q.purpose==='history')for(const value of values){
       value.priorSources=value.priorSources?.filter(s=>Date.parse(s.at)<=at);

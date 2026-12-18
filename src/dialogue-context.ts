@@ -1,3 +1,4 @@
+import {calendar,clockGuide,memoryView,localStamp} from './turn-clock.js';
 import type {CharacterTurnFacts} from './turn-context.js';
 import type {RoomSnapshot} from './desktop/room-context.js';
 import type {ConversationMessage} from './conversation.js';
@@ -115,23 +116,24 @@ export function dialogueSections(input:DialogueInput,prompt:string) {
   // unmodified request, never a guessed split on delimiters in user text.
   if(!input.original||!prompt.startsWith(input.original))return;
   const {facts:f,history,turn,bootstrap,media,current}=input;
+  const view=f.timeMode?memoryView(f,f.now):f;
   const {life,interaction,...state}=f.state;
   const relation=relationshipView(interaction);
   const {plan,live}=lifeView(life);
-  const {dialogue,notes,facts,recalled,events,references,previousTurn,room,publicContext}=f;
+  const {dialogue,notes,facts,recalled,events,references,previousTurn,room,publicContext}=view;
   const pub=publicContext?.status==='ok'&&publicContext.rooms.length?publicContext:undefined;
-  const past=history?.map(({id,seq,at,direction,text,truncated})=>({id,seq,at,direction,text,truncated}));
+  const past=history?.map(({id,seq,at,direction,text,truncated})=>({id,seq,at:f.timeMode?localStamp(at)??at:at,direction,text,truncated}));
   const data={dialogue,notes:evidence(notes),facts:evidence(facts?.map(factView)),recalled:evidence(recalled),
     events:evidence(events),references,previousTurn};
   return {
-    guide:[guide,relation.guidance!==undefined?'【interaction.relationship.guidance】'+json(relation.guidance):'',
+    guide:[guide,f.timeMode&&clockGuide,relation.guidance!==undefined?'【interaction.relationship.guidance】'+json(relation.guidance):'',
       dialogue&&EVIDENCE_GUIDE].filter(Boolean).join('\n'),
     plan:plan?'【life 排班和日程】'+json(plan):'',
     history:bootstrap||(past?.length?privateGuide+'\n'+json(table(past)):''),
     room:room?groupGuide+'\n'+json(roomView(room)):turn??'',
     public:pub?publicGuide+'\n'+json({...pub,rooms:pub.rooms.map(roomView)}):'',
     life:live===undefined?'':'【life 现状】'+json(live),
-    state:'【当前时间与相处状态】'+json({now:f.now,timezone:f.timezone,interaction:relation.interaction,...state}),
+    state:'【当前时间与相处状态】'+json({now:f.now,timezone:f.timezone,...(f.timeMode?{cal:calendar(f.now)}:{}),interaction:relation.interaction,...state}),
     memory:['【本轮相关资料】'+json(data),previousTurn&&feedback].filter(Boolean).join('\n'),
     media:media??'',
     current:current+prompt.slice(input.original.length),

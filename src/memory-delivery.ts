@@ -1,3 +1,5 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {memorySnapshot,type SnapshotScope} from './memory-consistency.js';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {revisionSettings,attributeOf,type RevisionPolicy} from './memory-changes.js';
@@ -7,6 +9,7 @@ import type {MemoryScope} from './memory-fact-store.js';
 
 export type MemoryBinding={
   account:string; directory:string; scope:MemoryScope; actor:string;
+  local?:{notesDir:string;peer?:string;revision?:MemoryBinding};
   dependencies:string[]; complete:boolean; signature:string;
 };
 type Input=Omit<MemoryBinding,'signature'>;
@@ -50,7 +53,10 @@ export function bindMemory(account:string,directory:string,policy:RevisionPolicy
   const keys=new Set<string>();
   const add=(prefix:string,rows:unknown)=>{
     if(!Array.isArray(rows))return;
-    for(const row of rows)if(typeof row?.id==='string')keys.add(prefix+row.id);
+    for(const row of rows)if(typeof row?.id==='string'){
+      keys.add(prefix+row.id);
+      if(prefix==='fact:')for(const id of row.mergedIds??[])keys.add('fact:'+id);
+    }
   };
   for(const note of turn?.notes??[]){
     const ref=(note as {factRecordId?:unknown})?.factRecordId;
@@ -66,8 +72,42 @@ export function bindMemory(account:string,directory:string,policy:RevisionPolicy
 export function currentMemory(binding:MemoryBinding) {
   try {
     const {signature,...input}=binding;
+    if(input.local){
+      const {local,account,directory,scope,dependencies,complete}=input;
+      if(local.revision ? !currentMemory(local.revision) : revisionSettings(account,directory))return false;
+      return memorySnapshot({account,directory,scope,notesDir:local.notesDir,peer:local.peer}).select(dependencies,complete)===signature;
+    }
     const settings=revisionSettings(input.account,input.directory);
     if(!settings)return false;
     return signature===measure(input,{...settings,scope:input.scope,actor:input.actor});
   } catch {return false;}
+}
+
+
+// Ordinary scopes have no revision manifest. Keep the existing, stricter
+// revision proof as a second, independent check where it is configured.
+export function bindScopedMemory(s:SnapshotScope,actor:string,turn:CharacterTurnFacts|undefined,
+    tools:boolean, policy?:RevisionPolicy):MemoryBinding {
+  const keys=new Set<string>();
+  for(const row of turn?.notes??[]) {
+    const note=row as {id?:string;factRecordId?:string};
+    if(note.id)keys.add('note:'+note.id);
+    if(note.factRecordId)keys.add('fact:'+note.factRecordId);
+  }
+  for(const [prefix,rows] of [['fact:',turn?.facts],['event:',turn?.events],['',turn?.recalled]] as const)
+    for(const row of rows??[])if(typeof (row as any)?.id==='string')keys.add(prefix+(row as any).id);
+  for(const f of turn?.facts??[])for(const id of (f as {mergedIds?:string[]}).mergedIds??[])keys.add('fact:'+id);
+  const dependencies=[...keys].sort(),complete=tools||!!turn?.references;
+  const signature=memorySnapshot(s).select(dependencies,complete);
+  return {account:s.account,directory:s.directory,scope:s.scope,actor,dependencies,complete,signature,
+    local:{notesDir:s.notesDir,peer:s.peer,revision:policy?bindMemory(s.account,s.directory,policy,turn,tools):undefined}};
+}
+
+const pendingDelivery=new AsyncLocalStorage<MemoryBinding|undefined>();
+export function withMemoryCheck<T>(binding:MemoryBinding|undefined,fn:()=>T) {
+  return pendingDelivery.run(binding,fn);
+}
+export function checkPendingMemory(){
+  const binding=pendingDelivery.getStore();
+  if(binding&&!currentMemory(binding))throw Error('Memory changed before desktop authorization');
 }

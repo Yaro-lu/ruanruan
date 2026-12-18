@@ -1,4 +1,4 @@
-# Ruanruan V1.3.0
+# Ruanruan V1.3.1
 
 [简体中文](README.md) | **English**
 
@@ -8,13 +8,12 @@ Ruanruan reads new messages from the official Linux WeChat client and sends repl
 
 [Quick start](#quick-start-and-deployment) · [Models](#model-integration) · [Conversation examples](#conversation-examples) · [Database](docs/DATABASE.en.md) · [Release history](docs/CHANGELOG.en.md)
 
-## What’s new in V1.3.0
+## What’s new in V1.3.1
 
-- Track individual questions in group conversations, associate combined replies with their source messages and check delivery receipts.
-- Keep search numbers separate from display names. When a native mention fails before sending, an eligible reply can quote the original message.
-- Use a shared V2 profile for generation, review and life simulation. Distinguish other speakers’ assumptions from the character’s own statements.
-- Record corrections with their sources and dates. Retrieve current facts separately from past events.
-- Route a single text message independently from images, tool requests and combined messages.
+- Recover eligible malformed text drafts once in an isolated session and run the usual review.
+- Share timestamps, speakers and quoted sources across generation and review.
+- Track memory revisions by conversation and recheck their validity before delivery.
+- Reconcile direct messages with request coverage and WeChat receipts. Count a multi-bubble reply once per source message.
 
 ## Model integration
 
@@ -80,7 +79,7 @@ For a fresh install on x86_64 Linux, clone the repository as the user that will 
 ### Copy into Codex or another coding agent
 
 ```text
-Deploy V1.3.0 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
+Deploy V1.3.1 of https://github.com/Yaro-lu/ruanruan on this Linux host. Read README.en.md, AGENTS.md, desktop/AGENTS.md and docs/DEPLOYMENT.en.md first. Verify the checkout version and service user.
 1. Detect an existing installation and inspect runtimes, disk, memory, ports and Docker networks. Initialize fresh private data for a new install, or back up an existing one. Scope changes to this project.
 2. List the WeChat login, owner binding, model endpoint and optional services I need. Give me the local credential filenames and permissions so I can enter secrets on the host. Configure M0–M3 from the role example and report the effective provider, model, effort and transport.
 3. Install dependencies, build the desktop and run offline checks against temporary data. Configure persona V2, data paths, subnet, systemd and manual takeover. Start the login desktop and give me the local access URL.

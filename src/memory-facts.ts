@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 // A scope names one independently correctable fact, not a topic or a paragraph.
 export interface FactScope { subject: string; attribute: string }
 export interface AtomicFact extends FactScope {
+  temporal?:'moment'|'day';
   id?: string; evidence: string; value?: string;
   assertion?: 'fact'|'plan'|'reported'|'uncertain'; validFrom?:string; validTo?:string;
   supersedes?:string; topics?:string[]; stable?:boolean; importance?:number; changeKind?:'update'|'correction'; expectedRevision?:number;

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { mkdirSync, openSync, closeSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { ConversationMessage } from './conversation.js';
+import {spokenState} from './memory-safety.js';
 import type { StateKey } from './continuity.js';
 import type { RelationshipEvidence } from './relationship.js';
 import { suppressedByForgetting } from './memory-recall.js';
@@ -74,6 +75,7 @@ export function createCharacterTurnStore(directory: string) {
     return { boundaries: rows.filter(row => row.kind === 'boundary' && row.sharing !== 'open').slice(-4) };
   }
   function commit(update: CharacterUpdate | undefined, messages: ConversationMessage[], memory: {
+    safety?:{write:boolean};
     continuity: { validate: Function; commit: Function; meta: Function };
     relationship: { validate: Function; commit: Function }; dir?:string;
     life: { followSpokenActivity: Function; observeDialogue: Function; observePlan?:Function };
@@ -108,7 +110,8 @@ export function createCharacterTurnStore(directory: string) {
     for (const entry of update.state ?? []) apply(() => {
       const reply = quote('out', entry.replyQuote);
       if (!reply) throw new Error('Undelivered state');
-      const valid = memory.continuity.validate([{ ...entry, evidence: entry.replyQuote, messageId: reply.id }], rows);
+      const text=memory.safety?.write?spokenState(reply,entry.key,entry.replyQuote,true):entry.text;
+      const valid = memory.continuity.validate([{ ...entry,text,evidence:entry.replyQuote,messageId:reply.id }],rows);
       memory.continuity.commit(valid, memory.continuity.meta().through ?? 0);
       if (entry.key === 'activity') memory.life.followSpokenActivity({...valid[0],scope:memory.dir ?? directory});
       if (entry.key === 'plan') memory.life.observePlan?.({...valid[0],scope:memory.dir ?? directory});

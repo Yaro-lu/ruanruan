@@ -1,3 +1,10 @@
+import {combineObservations,focusFor} from './memory-observations.js';
+import { eventAuthority, factAuthority, usable } from './memory-authority.js';
+import type { MemoryEvent } from './memory-events.js';
+import {visibleRoom,eventView} from './memory-safety.js';
+import { placeholder } from './memory-selection.js';
+import type {MemoryScope} from './memory-fact-store.js';
+import {calendar,chatView,localView,type ChatLines} from './turn-clock.js';
 import type {PersonContext} from './wechat/channel.js';
 import {DATA_DIR} from './constants.js';
 import {loadDesktopConfig} from './desktop/config.js';
@@ -13,7 +20,6 @@ import { searchMedia, describeMedia, MEDIA_ROOT, type CatalogCandidate } from '.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { searchSceneReferences, describeSceneReference } from './scene-references.js';
-import { placeholder } from './memory-selection.js';
 import { createHash } from 'node:crypto';
 import { createMemeClient, memeConfig, MEME_TOOL_SPEC } from './memecub.js';
 import { memoryEmbeddingConfig } from './embeddings.js';
@@ -21,7 +27,6 @@ import type { RecognizedMedia } from './media-recognition.js';
 import { createFishingTools } from './fishing.js';
 import {createCrossConversation} from './cross-conversation.js';
 import {createCrossDeliveryPlans} from './cross-delivery.js';
-import type {MemoryScope} from './memory-fact-store.js';
 import { createRecallEvidence } from './memory-evidence.js';
 import { IMAGE_CAMERA_MODES, IMAGE_CAPTURE_MOMENTS } from './image-composition.js';
 import {photoPlan} from './appearance-view.js';
@@ -58,7 +63,7 @@ export const MEMORY_WRITE_SPEC = { type: 'function', name: 'memory_update',
     required: ['operation'], additionalProperties: false } };
 
 // Registered on WeChat's own thread, never in global Codex configuration.
-export function createWechatTools(accountId: string, peerId: string, options: { directory?: string; mediaRoot?: string; memoryRoot?: string; currentUser?: string; messageId?: string; messageIds?: string[]; after?: number; person?:PersonContext; roomId?:string; roomContext?:RoomSnapshot; signal?: AbortSignal } = {}) {
+export function createWechatTools(accountId: string, peerId: string, options: { turnClock?:string; directory?: string; mediaRoot?: string; memoryRoot?: string; currentUser?: string; messageId?: string; messageIds?: string[]; after?: number; person?:PersonContext; roomId?:string; roomContext?:RoomSnapshot; signal?: AbortSignal } = {}) {
   const fishing = createFishingTools(accountId, options.roomId);
   const viewedImages:string[]=[];
   const recognizedMedia:RecognizedMedia[]=[];
@@ -93,13 +98,21 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
   const memeEnabled = externalMemeEnabled || localMemeEnabled;
   const memes = createMemeClient(options.directory);
   const recalledSourceIds = new Set<string>();
-  function factSources(allowHistory: boolean) {
+  let evidenceVersion:string|undefined;
+  function clearEvidence(){
+    recalledMemory.clear();
+    recalledRoomContext.length=0;
+    recalledSourceIds.clear();
+  }
+  function factSources(allowHistory: boolean,writing=false) {
     const journal = createConversationStore(accountId, peerId, options.directory);
     const current = journal.byIds(options.messageIds ?? []);
     const boundary = current.length ? Math.max(...current.map(row => row.seq)) : journal.latestSequence();
     const rows = [...current, ...(allowHistory ? [...journal.recent(24, 'companion'), ...journal.byIds([...recalledSourceIds])] : [])];
-    const forgotten = createMemoryStore(accountId, options.memoryRoot,options.person).load().forgotten ?? [];
-    return rows.filter(row => isLongTermMemorySource(row) && (!options.person||!options.roomId||(row.payload as any)?.chatContext?.actorId===options.person.actorId) && row.direction === 'in' && row.profile === 'companion' && row.seq <= boundary && row.seq > (options.after ?? 0)
+    const memory=createMemoryStore(accountId,options.memoryRoot,options.person);
+    const forgotten = memory.load().forgotten ?? [];
+    const mask=writing&&memory.safety.write?memory.exclusions(false,undefined,peerId,options.directory,undefined,true):undefined;
+    return rows.filter(row => (!mask||mask.message(row))&&isLongTermMemorySource(row) && (!options.person||!options.roomId||(row.payload as any)?.chatContext?.actorId===options.person.actorId) && row.direction === 'in' && row.profile === 'companion' && row.seq <= boundary && row.seq > (options.after ?? 0)
       && (current.some(item => item.id === row.id) || recalledSourceIds.has(row.id) || row.at > Date.now() - 30 * 60000))
       .map(row => ({ ...row, text: redactForgotten(row.text, forgotten, row.at) }));
   }
@@ -160,7 +173,7 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
         }
         if (args.operation === 'forget') {
           if (args.facts) {
-            const ids = memory.forgetFacts(args.facts, factSources(true)); forgotten = true; recalledMemory.clear();
+            const ids = memory.forgetFacts(args.facts, factSources(true)); forgotten = true; clearEvidence();
             return { removed: true, ids };
           }
           if (typeof args.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(args.id)) throw new Error('forget需要先查到现有记忆id');
@@ -169,15 +182,17 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
             removed: false, status: 'split_required', notes: [note],
             instruction: '这是旧复合记录，不能按整条删除。先split为有来源的独立事实，再只forget指定目标；不能声称已经删除。' };
           const removed = memory.forget(args.id); forgotten ||= removed;
-          if (removed) recalledMemory.clear();
+          if (removed) clearEvidence();
           return { removed, id: args.id };
         }
         if (args.operation === 'remember' && args.facts) {
           const sources = options.messageIds?.length
-            ? factSources(/记住|记得|记下来|别忘|保存|保留/u.test(options.currentUser))
+            ? factSources(/记住|记得|记下来|别忘|保存|保留/u.test(options.currentUser),true)
             : [{ id: options.messageId ?? 'explicit-user-request', seq: 0, at: Date.now(), direction: 'in' as const, text: options.currentUser, payload: {} }];
           for (const fact of args.facts) if (typeof fact.evidence !== 'string' || !sources.some(row => row.text.includes(fact.evidence))) throw new Error('事实必须引用已确认的用户原话');
-          return { saved: true, notes: memory.rememberFacts(args.facts, sources) };
+          const notes=memory.rememberFacts(args.facts, sources);
+          if(memory.safety.read)clearEvidence();
+          return {saved:true,notes};
         }
         // Compatibility for already registered native tool schemas. New threads
         // expose only the atomic facts contract above, not this legacy argument.
@@ -187,7 +202,8 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
         // fluent reply can conceal a second, disconnected note whose subject
         // and unchanged details will be lost in a later independent session.
         if (/纠正|更正|改(?!天)/u.test(options.currentUser)) {
-          const facts = memory.load().notes.filter(note => note.kind === 'fact');
+          const mask=memory.exclusions(false);
+          const facts = memory.load().notes.filter(note => note.kind === 'fact' && mask.note(note));
           if (!facts.some(note => note.id === args.id)) {
             const related = memory.recall(`${args.instruction} ${args.evidence}`).filter(note => note.kind === 'fact');
             return { saved: false, status: 'correction_requires_existing_id',
@@ -215,31 +231,50 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
             (actorId,roomId)=>options.person?identities.view({platform:'wechat',channelAccountId:options.person.accountId,actorId},roomId):undefined);
           const snapshot=rooms.history(options.roomId,args.query,roomBefore);
           if(!args.query.trim()&&snapshot.messages.length)roomBefore=snapshot.messages[0].id;
-          recalledRoomContext.push(snapshot);
           roomHistory=snapshot;
         }
         const memory = createMemoryStore(accountId, options.memoryRoot,options.person);
         const before=memory.view?.snapshot();
+        const version=memory.consistency(peerId,options.directory)?.version;
         const config = memoryEmbeddingConfig(options.directory);
         let semantic;
-        try { if (!args.at) semantic = await memory.semantic(peerId, options.after, options.directory).search(args.query, { config, signal: options.signal, force: true, historical }); }
+        const display:ChatLines|undefined=options.turnClock?new Map():undefined;
+        try { if (!args.at) semantic = await memory.semantic(peerId, options.after, options.directory).search(args.query, { config, signal: options.signal, force: true, historical, display }); }
         catch { semantic = { status: 'lexical_fallback', hits: [] }; }
         const state=memory.load(),forgotten=state.forgotten??[];
         const guard=memory.view?.snapshot();
-        const mask = memory.exclusions(historical || !!args.at, state);
-        if (roomHistory) roomHistory.messages = roomHistory.messages.filter(row =>
-          mask.message(row) && (!args.at || row.at <= Date.parse(args.at)));
+        const mask = memory.exclusions(historical || !!args.at, state,peerId,options.directory,guard);
+        const focus=focusFor(args.query);
+        const narrow=memory.safety.read&&!historical&&!args.at&&memory.factContext.scope.kind==='group';
+        const applicable=(row:{id:string;text:string;payload?:unknown;replyTo?:unknown})=>
+          mask.rawAllowed(row)&&(!narrow||focus.relevant(row.text));
+        if (roomHistory) roomHistory = visibleRoom(roomHistory,row =>
+          applicable(row)&&mask.message(row) && (!args.at || row.at <= Date.parse(args.at)));
+        if(version){
+          if(version!==memory.consistency(peerId,options.directory)?.version){
+            clearEvidence();
+            throw Error('Memory changed during recall');
+          }
+          const next=JSON.stringify([version,guard?.version]);
+          if(evidenceVersion!==next)clearEvidence();
+          evidenceVersion=next;
+        }
         if(guard){
           if(before?.version!==guard.version)semantic={status:'lexical_fallback',hits:[]};
           recalledMemory.align(guard.version);
-          if(roomHistory)roomHistory.messages=roomHistory.messages.filter(m=>guard.message(m)&&(!args.at||m.at<=Date.parse(args.at)));
+          if(roomHistory)roomHistory=visibleRoom(roomHistory,m=>guard.message(m));
         }
-        const publicContext=!args.at&&!guard&&cross&&chatContext&&!options.roomId?cross.publicContext({context:chatContext,query:args.query,room:args.room}):undefined;
+        if(roomHistory){
+          roomHistory={...roomHistory,messages:roomHistory.messages.map(mask.label)};
+          recalledRoomContext.push(roomHistory);
+        }
+        const publicContext=!args.at&&!guard&&cross&&chatContext&&!options.roomId?memory.publicHistory(cross.publicContext({context:chatContext,query:args.query,room:args.room})):undefined;
         const scopes:MemoryScope[]=!guard&&cross&&chatContext&&!options.roomId?cross.sharedGroups(chatContext).map(row=>row.scope):[];
         const messages = createConversationStore(accountId, peerId, options.directory).search(args.query, 'companion')
-          .filter(row => row.seq > (options.after ?? 0) && mask.message(row) && !placeholder(row.text)
+          .filter(row => row.seq > (options.after ?? 0) && (!memory.safety.read || isLongTermMemorySource(row)) && applicable(row) && mask.message(row) && !placeholder(row.text)
             && (!guard || guard.message(row)) && (!args.at || row.at <= Date.parse(args.at)))
-          .map(row => {
+          .map(original => {
+            const row=mask.overlay?mask.overlay.history(original):original;
             const text = redactForgotten(row.text, forgotten, row.at);
             return { ...row, text, ...(text !== row.text ? { payload: undefined } : {}) };
           });
@@ -248,25 +283,67 @@ export function createWechatTools(accountId: string, peerId: string, options: { 
         const snapshot=memory.view?.lookup({scope:memory.factContext.scope,subject:memory.factContext.ownSubject,
           persona:'ruanruan',query:args.query,purpose:args.at?'history':'current',at:args.at});
         if(guard&&snapshot?.version!==guard.version)throw Error('Memory changed during recall');
-        const events = snapshot && args.at ? snapshot.events
+        const instant = args.at ? Date.parse(args.at) : Date.now();
+        const edits=memory.safety.read?(args.at?memory.corrections(undefined,instant):mask.overlay)?.edits:undefined;
+        const interpret=(e:MemoryEvent)=>edits?.event(e)??e;
+        const events = snapshot && args.at ? snapshot.events.map(interpret)
           : memory.recallEvents(args.query, historical || !!args.at).flatMap(event => {
             if (!args.at && (guard || !historical)) return [event];
-            const history = memory.events.timeline(event.id, memory.factContext.scope);
+            const history = memory.events.timeline(event.id, memory.factContext.scope).map(interpret)
+              .filter(e=>!memory.safety.read||e.sources.every(mask.allowed));
             if (!args.at) return [{ ...event, history }];
             const past = history.find(row => row.recordedAt <= Date.parse(args.at));
             return past ? [past] : [];
           });
-        return recalledMemory.capture(args.query, { semantic:args.at?undefined:semantic,roomHistory,publicContext,
+        if(display&&semantic)semantic={...semantic,hits:chatView(semantic.hits,display)};
+        const audit = memory.safety.read && (historical || !!args.at);
+        const project = (event: MemoryEvent) => audit
+          ? {...eventView(event), authority:eventAuthority(event, instant)} : eventView(event);
+        const rawFacts=snapshot&&args.at?snapshot.facts:args.at||historical
+          ?memory.factContext.store.citedAt({scopes:[memory.factContext.scope,...scopes],query:args.query,
+            at:args.at,includeHistory:!args.at&&historical,limit:8}).filter(f=>f.status!=='retracted')
+          :memory.recallFacts(args.query,scopes);
+        // Explicit history may include an adjacent corroborating detail. It
+        // must pass the original reader and citation checks independently.
+        const linked=audit&&!args.at&&edits?edits.companions(rawFacts.map(f=>f.id)):[];
+        const extras=linked.length?memory.factContext.store.citedAt({scope:memory.factContext.scope,
+          ids:linked,includeHistory:true,limit:8}).filter(f=>f.status==='active'):[];
+        const recalledFacts=memory.projectFacts([...rawFacts,...extras],args.at,audit);
+        const material={ ...(memory.safety.read?{purpose:audit?'history':'current'}:{}),semantic:args.at?undefined:semantic,roomHistory,publicContext,
           ...(snapshot?{unresolved:snapshot.pending,version:snapshot.version}:{}),
-          facts: snapshot && args.at ? snapshot.facts : args.at || historical ? memory.factContext.store.citedAt({ scopes: [memory.factContext.scope, ...scopes], query: args.query, at: args.at, includeHistory: !args.at && historical, limit: 8 })
-            .filter(f => f.status !== 'retracted') : memory.recallFacts(args.query,scopes),
-          events,
+          facts: recalledFacts
+            .filter(f=>!memory.safety.read||f.sources.every(mask.allowed))
+            .flatMap(f=>{
+              if (!audit) return [f];
+              const authority = factAuthority(f, instant);
+              if (!usable(authority,'history')) return [];
+              return [{...f, authority, priorSources:f.priorSources?.filter(mask.allowed)}];
+            }),
+          events:memory.safety.read?events.filter(e=>e.sources.every(mask.allowed)).map(e=>{
+            const projected=project(e);
+            return 'history' in e&&Array.isArray(e.history)?{...projected,history:e.history.map(project)}:projected;
+          }):events,
           notes: args.at?[]:memory.recall(args.query).filter(note => note.kind !== 'task' && (note.kind !== 'fact' || note.id !== note.factRecordId)),
           ownLife: args.at || guard?.restricted?[]:memory.life.recall(args.query,memory.dir),
-          handoff: args.at || guard?.restricted?[]:rankMemories(state.handoff ? [{ id: 'handoff', kind: 'task', text: state.handoff }] : [], args.query)
+          handoff: args.at || guard?.restricted||memory.safety.read?[]:rankMemories(state.handoff ? [{ id: 'handoff', kind: 'task', text: state.handoff }] : [], args.query)
             .slice(0, 1).map(row => ({ text: row.text.slice(0, 4000), source: 'saved_summary', delivery: 'legacy_not_verified' })),
-          history: args.at || guard?.restricted?[]:memory.searchHistory(args.query),
-          messages: messages.map(row => ({ id: row.id, at: row.at, direction: row.direction, text: row.text.slice(0, 4500), payload: guard?undefined:row.payload })) });
+          history: args.at || guard?.restricted||memory.safety.read?[]:memory.searchHistory(args.query),
+          messages: messages.map(row => mask.label({ id: row.id, at: row.at, direction: row.direction, text: row.text.slice(0, 4500), payload: guard?undefined:memory.safety.read?{
+            chatContext:(row.payload as any)?.chatContext&&{actorId:(row.payload as any).chatContext.actorId,
+              personId:(row.payload as any).chatContext.person?.id,actorName:(row.payload as any).chatContext.actorName},
+            replyTo:(row.payload as any)?.replyTo}:row.payload })) };
+        if(memory.safety.read) {
+          const allowed=memory.citations(peerId,[...material.facts,...material.events,...material.notes],options.directory);
+          material.facts=combineObservations(material.facts.filter(allowed));
+          if(material.semantic?.hits&&narrow){
+            const seen=new Set(material.facts.flatMap(f=>f.mergedIds??[f.id]).map(id=>'fact:'+id));
+            material.semantic={...material.semantic,hits:material.semantic.hits.filter(h=>!seen.has(h.id))};
+          }
+          material.events=material.events.filter(allowed);
+          material.notes=material.notes.filter(allowed);
+        }
+        const captured=recalledMemory.capture(args.query,material);
+        return options.turnClock?{...localView(captured),cal:calendar(options.turnClock)}:captured;
       }
       if (name === 'character_scene') {
         if (args.kind !== undefined && !['image', 'video'].includes(args.kind)) throw new Error('不支持的素材类型');

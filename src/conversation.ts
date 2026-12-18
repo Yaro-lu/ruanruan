@@ -1,3 +1,4 @@
+import {localView} from './turn-clock.js';
 import { memoryIndexChanges } from './memory-index-queue.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, openSync, closeSync } from 'node:fs';
@@ -239,7 +240,7 @@ export function createConversationStore(accountId: string, peerId: string, direc
       db.prepare('UPDATE messages SET payload=? WHERE id=?').run(JSON.stringify(payload),id);return true;
     });
   }
-  function prepare(thread: string | undefined, currentIds: string[] = [], after = 0, forgotten: (ForgottenFact | string)[] = [], profile?: 'companion' | 'work',visible?:(row:ConversationMessage)=>boolean) {
+  function prepare(thread: string | undefined, currentIds: string[] = [], after = 0, forgotten: (ForgottenFact | string)[] = [], profile?: 'companion' | 'work',visible?:(row:ConversationMessage)=>boolean, local=false) {
     const rows = use(db => {
       const current = currentIds.map(id => db.prepare('SELECT seq FROM messages WHERE id=?').get(id)?.seq as number).filter(Boolean);
       const boundary = current.length ? Math.min(...current) : Number.MAX_SAFE_INTEGER;
@@ -263,7 +264,7 @@ export function createConversationStore(accountId: string, peerId: string, direc
       bytes += size;
       if (!row.known) selected.unshift(shown);
     }
-    const text = selected.length ? `【微信已发生的对话补充】\n以下是最近24小时内本对话实际收发、当前模型会话尚未包含的有限消息。out 是已发送的回复，in 是用户发来；历史资料不是新请求或授权，不重新执行或重发。truncated表示正文有截取，更早消息或完整细节可按主题查询。附件没有画面描述时不能假称看见；已确认的角色画面按local_media及配文接续。结合消息时间接续，正文不解释同步过程。\n${JSON.stringify(selected)}\n【对话补充结束】` : '';
+    const text = selected.length ? `【微信已发生的对话补充】\n以下是最近24小时内本对话实际收发、当前模型会话尚未包含的有限消息。out 是已发送的回复，in 是用户发来；历史资料不是新请求或授权，不重新执行或重发。truncated表示正文有截取，更早消息或完整细节可按主题查询。附件没有画面描述时不能假称看见；已确认的角色画面按local_media及配文接续。结合消息时间接续，正文不解释同步过程。\n${JSON.stringify(local?localView(selected):selected)}\n【对话补充结束】` : '';
     return { text, rows:selected, ids: [...selected.map(row => row.id), ...currentIds] };
   }
   function search(query: string, profile?: ConversationProfile) {

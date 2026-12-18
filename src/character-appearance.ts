@@ -1,3 +1,4 @@
+import {withdrawnPhotoMessages} from './memory-read-corrections.js';
 import {appearanceView} from './appearance-view.js';
 import {readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
@@ -60,6 +61,7 @@ export function appearanceSources(context:AppearanceContext):AppearanceSource[]{
     }
   }
   if(context.peerId){
+    const withdrawn=withdrawnPhotoMessages(factsDirectory,context.accountId);
     const key=createHash('sha256').update(JSON.stringify([context.accountId,context.peerId])).digest('hex').slice(0,24);
     const path=join(context.directory,'conversations',key+'.sqlite3');
     if(existsSync(path)){
@@ -69,7 +71,7 @@ export function appearanceSources(context:AppearanceContext):AppearanceSource[]{
         for(const row of db.prepare(`SELECT m.id,m.at,m.direction,m.text,m.payload FROM messages m JOIN contexts c ON c.message_id=m.id
           WHERE c.profile='companion' ORDER BY m.seq DESC LIMIT 100`).all()){
           const payload=JSON.parse(String(row.payload));
-          if(payload.local_media||payload.memoryPolicy?.excludeFromLongTerm)continue;
+          if(withdrawn.has(String(row.id))||payload.local_media||payload.memoryPolicy?.excludeFromLongTerm)continue;
           add({id:`chat:${row.id}`,at:new Date(Number(row.at)).toISOString(),kind:row.direction==='out'?'ruanruan_dialogue':'other_person_dialogue',
             text:String(row.text),quote:String(row.text),subject:row.direction==='out'?'阮阮':payload.chatContext?.actorName??'对方'});
         }

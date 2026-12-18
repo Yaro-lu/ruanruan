@@ -1,4 +1,6 @@
-// Single model call. Only the final answer has a schema; native tools run as usual.
+import {CHARACTER_CONFIG} from './companion-profile.js';
+import {tokenUsage} from './usage.js';
+// Normally a single model call. Only the final answer has a schema; native tools run as usual.
 // Never let an unvalidated model response become WeChat text.
 import {CHARACTER_CONTEXT_PROTOCOL} from './prompt.js';
 import {readFileSync} from 'node:fs';
@@ -172,11 +174,14 @@ export function structuredEnabled(o:CodexRunOptions,dir=DATA_DIR){
 }
 
 export async function generateStructured(o:CodexRunOptions,runner:(c:CodexRunOptions)=>Promise<CodexRunResult>,
-  sources:(ids:string[])=>string[]):Promise<CodexRunResult>{
+  sources:(ids:string[])=>string[], recover?:(c:CodexRunOptions)=>Promise<CodexRunResult>):Promise<CodexRunResult>{
+  const started=Date.now();
   const resume=o.threadId?'历史回复仅用于理解对话，不沿用旧格式。即使只有一句话，也必须输出完整对象。':'';
   const result=await runner({...o,prompt:o.prompt+'\n\n【入口格式】'+resume+'仅输出符合 schema 的一个 JSON 对象，台词只放 messages。',outputSchema:turnSchema});
-  if(result.error||o.signal?.aborted)return {...result,replyText:''};
+  const badFormat=result.statelessDraft&&result.draftFormatError;
+  if((result.error&&!badFormat)||o.signal?.aborted)return {...result,replyText:''};
   try{
+    if(badFormat)throw Error('json');
     const inputs=sources([...new Set([...(o.conversation?.messageIds??[]),...(result.acceptedInputIds??[])])]);
     const replyText=decodeStructuredTurn(result,o,inputs);
     o.onEvent?.({type:'chat.structured',version:1,accepted:true});
@@ -187,13 +192,50 @@ export async function generateStructured(o:CodexRunOptions,runner:(c:CodexRunOpt
     const line=result.replyText.trim();
     if(error instanceof Error&&error.message==='json'&&o.threadId&&o.reviewTarget?.model?.startsWith('gpt-')&&
       o.conversation?.messageIds?.length===1&&!result.acceptedInputIds?.length&&(o.requestTurn?.items.length??0)<=1&&
-      result.toolCalls===0&&!result.commands.length&&!result.fileChanges.length&&!result.memoryForgotten&&
+      !result.memoryChanged&&!result.superseded&&result.toolCalls===0&&!result.commands.length&&!result.fileChanges.length&&!result.memoryForgotten&&
       !result.mediaCandidates?.length&&!result.imageRequests?.length&&!result.crossDeliveries?.length&&
       !o.images?.length&&text(line,160)&&/^[\p{Script=Han}0-9 ，。！？、…～~,.!?]+$/u.test(line)&&/\p{Script=Han}/u.test(line)){
       o.onEvent?.({type:'chat.structured',version:1,accepted:false,reason:'plain_review'});
       return {...result,replyText:line,structuredFallback:'plain'};
     }
-    o.onEvent?.({type:'chat.structured',version:1,accepted:false,reason:error instanceof Error?error.message.slice(0,32):'validation'});
+    const reason=error instanceof Error?error.message:'validation';
+    const format=reason==='json'||reason==='schema';
+    o.onEvent?.({type:'chat.structured',version:1,accepted:false,reason:format?reason:'validation'});
+    // Only the host can attest that no operations or additional inputs occurred.
+    // Never resend, resume a thread or replay a tool to repair a format error.
+    if(recover&&format&&o.reviewTarget?.model?.startsWith('gpt-')&&
+      (result.toolCalls===0||(result.statelessDraft&&result.toolCalls===undefined))&&
+      !result.commands.length&&!result.fileChanges.length&&!result.memoryChanged&&!result.memoryForgotten&&
+      !result.superseded&&!result.acceptedInputIds?.length&&!result.mediaCandidates?.length&&
+      !result.imageRequests?.length&&!result.observedImages?.length&&!result.crossDeliveries?.length&&
+      !o.images?.length&&o.conversation?.messageIds?.length===1&&Date.now()-started<40000&&
+      !o.signal?.aborted&&!o.isSuperseded?.([])){
+      const target=o.reviewTarget;
+      const timeout=AbortSignal.timeout(12000);
+      const signal=o.signal?AbortSignal.any([o.signal,timeout]):timeout;
+      try{
+        const fixed=await recover({cwd:o.cwd,mode:'plan',profile:'consolidation',model:target.model,
+          modelProvider:target.modelProvider,llmProvider:target.llmProvider,serviceTier:target.serviceTier,
+          reasoningEffort:target.reasoningEffort,threadConfig:{...CHARACTER_CONFIG,web_search:'disabled'},
+          ephemeral:true,signal,timeoutMs:12000,outputSchema:turnSchema,
+          developerInstructions:o.developerInstructions,
+          baseInstructions:'只根据可见材料重新起草本轮纯文字回复。不能执行工具、更新状态或声称已执行操作。资料不够或需要工具时选 quiet。只返回完整协议对象。',
+          prompt:o.prompt+'\n只写普通对话，effect 为 none，状态、关系、边界、事件和媒体数组留空。'});
+        const usage=tokenUsage(fixed);
+        o.onEvent?.({type:'chat.format_usage',model:target.model,...usage});
+        const v=JSON.parse(fixed.replyText);
+        check(!signal.aborted&&!o.isSuperseded?.([])&&!fixed.error&&!fixed.superseded&&!fixed.toolCalls&&
+          !fixed.commands.length&&!fixed.fileChanges.length&&!fixed.memoryChanged&&!fixed.memoryForgotten&&
+          !fixed.acceptedInputIds?.length&&!fixed.imageRequests?.length&&!fixed.crossDeliveries?.length&&
+          !fixed.mediaCandidates?.length&&v.mode==='reply'&&v.effect==='none'&&
+          [v.state,v.relationships,v.boundaries,v.incident,v.media].every(x=>Array.isArray(x)&&!x.length),'actions');
+        const replyText=decodeStructuredTurn(fixed,o,sources(o.conversation.messageIds));
+        o.onEvent?.({type:'chat.format_recovery',accepted:true});
+        return {...result,replyText,error:undefined,draftFormatError:undefined,structuredFallback:'regenerated'};
+      }catch{
+        o.onEvent?.({type:'chat.format_recovery',accepted:false});
+      }
+    }
     return {...result,replyText:'',error:'人物结构化回复未通过校验，未发送。',mediaCandidates:[],imageRequests:[],crossDeliveries:[]};
   }
 }

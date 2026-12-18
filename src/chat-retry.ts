@@ -2,6 +2,7 @@ import {pinDialogueRoute,selectDialogueAdapter} from './dialogue-router.js';
 import {runDialogueDraft} from './dialogue-draft.js';
 import {generateStructured,structuredEnabled,structuredInstructions} from './structured-turn.js';
 import {currentMemory,type MemoryBinding} from './memory-delivery.js';
+import {visibleRoom} from './memory-safety.js';
 import {linkedContext} from './topic.js';
 import {beginRequests,markTurn} from './desktop/request-ledger.js';
 import { runWithMemory, type createMemoryStore } from './memory.js';
@@ -73,7 +74,11 @@ async function runConversationTurnWithinBudget(options: CodexRunOptions, session
         characterReview:{status:'approved', checks:0,elapsedMs:0,issues:[],model:'local-social-rule',inputTokens:0,outputTokens:0,
           approvedReplyHash:createHash('sha256').update('').digest('hex')},timing:{elapsedMs:0} };
     }
-    const rows = c ? createConversationStore(c.accountId, c.peerId).recent(24).filter(row => row.seq > (c.after ?? 0)) : [];
+    const mask=memory.safety?.read&&c?memory.exclusions(false,undefined,c.peerId):undefined;
+    if(mask?.restricted)options={...options,referencedContext:undefined,turnContext:undefined,
+      roomContext:options.roomContext?visibleRoom(options.roomContext,mask.message):undefined};
+    const rows = c ? createConversationStore(c.accountId, c.peerId).recent(24)
+      .filter(row => row.seq > (c.after ?? 0)&&(!mask||mask.message(row))) : [];
     if (options.personaContext && !options.signal?.aborted && isRepeatedFarewell(rows, c?.messageIds ?? [])) {
       options.onEvent?.({ type: 'chat.closed', reason: 'repeated-farewell' });
       return { replyText: '', replyDisposition: 'no_reply', threadId: session.threadId, commands: [], fileChanges: [],
@@ -124,6 +129,8 @@ async function runReviewedTurn(options: CodexRunOptions, session: Session,
   if (options.profile === 'companion' && !options.signal?.aborted)
     options.onEvent?.({type: 'chat.generation', phase: 'started'});
   if(options.requestTurn&&options.requestAttempt)markTurn(options.requestTurn,options.requestAttempt,'read');
+  let sourceFence:string|undefined;
+  const fence=()=>memory.exclusions(false,undefined,options.conversation?.peerId).fence;
   let actorContext: string | undefined;
   let actorFacts: CodexRunOptions['turnFacts'];
   let binding:MemoryBinding|undefined,complete:MemoryBinding|undefined;
@@ -132,20 +139,27 @@ async function runReviewedTurn(options: CodexRunOptions, session: Session,
   const generation = structured ? {...options, fullConversationInput:!!adapter, developerInstructions:structuredInstructions(options.developerInstructions??'')} : options;
   const result = await generateConversationTurn(generation, session, memory, persist, async call => {
     if (call.profile === 'companion') { actorContext = call.prompt; actorFacts = call.turnFacts;
-      if(memory.view) {
-        binding=memory.deliveryEvidence(actorFacts);
-        complete=memory.deliveryEvidence(actorFacts,true);
+      if(memory.safety?.read&&!memory.view)sourceFence=fence();
+      if(memory.view || memory.safety?.read) {
+        binding=memory.deliveryEvidence(actorFacts,false,options.conversation?.peerId);
+        complete=memory.deliveryEvidence(actorFacts,true,options.conversation?.peerId);
       }
     }
     if (structured) {
       const c=call.conversation!;
       return generateStructured(call,adapter ? req=>runDialogueDraft(req,adapter,runner) : runner,ids=>createConversationStore(c.accountId,c.peerId).byIds(ids)
-        .filter(row=>row.direction==='in'&&row.profile==='companion').map(row=>row.text));
+        .filter(row=>row.direction==='in'&&row.profile==='companion').map(row=>row.text),runner);
     }
     return runner(call);
   });
   if(result.toolCalls||result.memoryForgotten)binding=complete;
-  const invalid=()=>!!binding && !currentMemory(binding);
+  // A successful tool write invalidates its own earlier snapshot. Review the
+  // fresh scope, then also recheck for changes made while review was running.
+  if(memory.safety?.read && (result.memoryChanged||result.memoryForgotten)){
+    if(sourceFence!==undefined)sourceFence=fence();
+    binding=memory.deliveryEvidence(undefined,true,options.conversation?.peerId);
+  }
+  const invalid=()=>!!binding&&!currentMemory(binding)||sourceFence!==undefined&&sourceFence!==fence();
   const discard=():CodexRunResult=>{
     session.rotateBeforeNext=true;
     persist();

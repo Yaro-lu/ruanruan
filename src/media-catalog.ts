@@ -1,3 +1,4 @@
+import {withdrawnPhotos} from './memory-read-corrections.js';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { DATA_DIR } from './constants.js';
@@ -97,7 +98,8 @@ export interface MediaSearchResult {
 // The caller supplies the intended subject after resolving the conversation.
 export function searchMedia(query: string, owner: string,
   options: { kind?: 'image' | 'video'; selection?: 'match' | 'random'; purpose?: 'reaction'; sceneReferenceId?: string; allowRepeat?: boolean; assetId?: string; strict?: boolean; random?: () => number } = {}, root = MEDIA_ROOT, directory = DATA_DIR): MediaSearchResult {
-  const catalog = loadCatalog(root,options.strict).filter(asset =>
+  const withdrawn=withdrawnPhotos(directory);
+  const catalog = loadCatalog(root,options.strict).filter(asset => !withdrawn.has(asset.asset_id) &&
     (!options.strict||asset.kind!=='image'||eligiblePortrait(asset)) && (!options.kind || asset.kind === options.kind)
     && (asset.purpose === 'reaction') === (options.purpose === 'reaction')
     && (!options.sceneReferenceId || asset.scene_reference_id === options.sceneReferenceId));

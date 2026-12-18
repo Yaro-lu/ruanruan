@@ -1,4 +1,10 @@
-import {bindMemory} from './memory-delivery.js';
+import {roomRole} from './room-role.js';
+import {combineObservations,focusFor} from './memory-observations.js';
+import {readCorrections} from './memory-read-corrections.js';
+import type { Window as ConsolidationWindow } from './consolidation-window.js';
+import { eventAuthority, factAuthority, messageOrigin, usable } from './memory-authority.js';
+import {journalFilter,memorySnapshot} from './memory-consistency.js';
+import {bindMemory,bindScopedMemory} from './memory-delivery.js';
 import { createMemoryView } from './memory-view.js';
 import type { EmbeddingConfig } from './embeddings.js';
 import { createRevisionQueue, type SyncHandler } from './memory-sync.js';
@@ -13,6 +19,12 @@ import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, write
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import {speechRules} from './memory-speech.js';
+import {timeMode,chatView,type ChatLines,type ChatLine} from './turn-clock.js';
+import {desktopScopeId} from './conversation-scope.js';
+import {memorySettings} from './turn-clock.js';
+import {sourceFilter,visibleRoom,eventView} from './memory-safety.js';
+import {isFishingRoom} from './fishing.js';
 import { DATA_DIR } from './constants.js';
 import { retireThread } from './thread-retirement.js';
 import { beijingTime } from './life-day-plan.js';
@@ -28,7 +40,7 @@ import { createRelationshipStore } from './relationship.js';
 import { createLifeStore } from './character-life.js';
 import { deliveredSceneContext } from './media-context.js';
 import { recognizeMedia, recognizedMediaContext } from './media-recognition.js';
-import { createMemoryEventStore, eventDocument, summaryDocument } from './memory-events.js';
+import { type MemoryEvent, createMemoryEventStore, eventDocument, summaryDocument } from './memory-events.js';
 import { memoryStrength } from './memory-retention.js';
 import { correctionMask, currentFact, expiredEvent, placeholder, presented, redundantPlan } from './memory-selection.js';
 import { chatDocuments, createSemanticMemory, trivialMemoryQuery, type MemoryDocument } from './semantic-memory.js';
@@ -120,6 +132,8 @@ export function createWorkMemoryStore(accountId: string, directory = DATA_DIR) {
 export function createMemoryStore(accountId: string, root?: string, person?:PersonContext, scope: 'companion' | 'work' = 'companion', revisions?:RevisionSettings) {
   if(scope==='companion')revisions??=revisionSettings(accountId,root??DATA_DIR);
   const dir = memoryDirectory(accountId, root);
+  const safety=scope==='companion' && (!person?.platform||person.platform==='wechat')&&!isFishingRoom(accountId,person?.audience)
+    ?memorySettings(accountId,root??DATA_DIR):{read:false,write:false};
   const statePath = join(dir, 'memory.json');
   mkdirSync(join(dir, 'history'), { recursive: true, mode: 0o700 });
   mkdirSync(join(dir, 'handoffs'), { recursive: true, mode: 0o700 });
@@ -137,9 +151,14 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
   }
   const character = createCharacterTurnStore(person?.audience.endsWith('@chatroom')?join(dir,'actors',createHash('sha256').update(person.actorId).digest('hex').slice(0,16)):dir);
   const factContext=createFactContext(accountId,root??DATA_DIR,person,scope==='work',revisions);
+  const snapshotScope=(peer?:string,journalDirectory?:string)=>({account:accountId,directory:root??DATA_DIR,
+    scope:factContext.scope,notesDir:dir,peer,journalDirectory});
+  const consistency=(peer?:string,journalDirectory?:string)=>safety.read?memorySnapshot(snapshotScope(peer,journalDirectory)):undefined;
+  const citations=(peer:string|undefined,rows:Parameters<typeof journalFilter>[1],directory?:string)=>
+    safety.read?journalFilter(snapshotScope(peer,directory),rows):()=>true;
   const importedPath=join(dir,'fact-import.json');
   const events = createMemoryEventStore(root ?? DATA_DIR,factContext.policy);
-  const view=factContext.policy?createMemoryView(factContext.policy,factContext.store,events,()=>load().forgotten??[],false,factContext.relevant):undefined;
+  const view=factContext.policy?createMemoryView(factContext.policy,factContext.store,events,()=>load().forgotten??[],false,factContext.relevant,safety.read?corrections:undefined):undefined;
   function allowedNote(note:Note,guard=view?.snapshot()){
     if(!guard)return true;
     if(!note.source && guard.restricted)return false;
@@ -178,17 +197,112 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
   function recallFacts(query:string,extraScopes:MemoryScope[]=[],limit=8,relatedPersonIds:string[]=[]) {
     const rows = view ? view.rankCurrent(query,limit,relatedPersonIds)
       : factContext.relevant(query,extraScopes,limit,relatedPersonIds);
-    return selectFacts(rows);
+    return selectFacts(rows,query);
   }
-  function selectFacts(rows: StoredMemoryFact[]) {
+  // The database and memory view own visibility and revision checks. This
+  // second gate only narrows how an already visible row can be used.
+  function noteView(note: Note): Note {
+    if (!safety.read || note.source?.speaker !== 'assistant') return note;
+    // Keep the original note and its citations on disk. Only the delivered
+    // wording may be presented, never the consolidator's interpretation.
+    const quote = note.source.quote?.split('\n【已发送的')[0].trim();
+    return { ...note, kind:'exchange', status:'recorded',
+      source:{...note.source,quote}, text:quote ? '当时说过：' + quote : '原话不详' };
+  }
+  function automaticFact(f: StoredMemoryFact, now: number) {
+    return safety.read ? usable(factAuthority(f, now), 'automatic') : currentFact(f, now);
+  }
+  function visibleEvent(event: MemoryEvent, history: boolean, now: number) {
+    return safety.read ? usable(eventAuthority(event, now), history ? 'history' : 'automatic')
+      : history || !expiredEvent(event, now);
+  }
+  function corrections(target=factContext.scope,now=Date.now()) {
+    return readCorrections(root??DATA_DIR,target,
+      target.kind===factContext.scope.kind&&target.id===factContext.scope.id?accountId:undefined,now);
+  }
+  // Public facts seen via a private conversation must retain the source
+  // room's corrections. Do not apply room IDs to the private journal.
+  function projectFacts(rows:StoredMemoryFact[],at?:string,history=!!at) {
+    if(!safety.read)return rows;
+    const byScope=new Map<string,ReturnType<typeof corrections>>();
+    return rows.flatMap(row=>{
+      const key=JSON.stringify([row.scope.kind,row.scope.id]);
+      if(!byScope.has(key))byScope.set(key,corrections(row.scope,at?Date.parse(at):Date.now()));
+      const overlay=byScope.get(key)!;
+      const result=overlay.fact(row);
+      // An old group-local alias grants no new cross-room association.
+      if(result&&row.scope.id!==factContext.scope.id&&result.subjectId!==row.subjectId)return [];
+      if(at && result && !result.observation && result.validTo!==row.validTo && result.validTo && Date.parse(result.validTo)<=Date.parse(at))return [];
+      if(!result||at&&result.observation&&Date.parse(result.source.at)>Date.parse(at))return [];
+      const parts=overlay.edits.parts(row,history);
+      return parts.length>1?[result,...parts.slice(1)]:[result];
+    });
+  }
+  function selectFacts(rows: StoredMemoryFact[],query='') {
+    rows=projectFacts(rows);
+    const now = Date.now();
     const ids = rows.filter(f => f.assertion === 'plan' && f.scope.id === factContext.scope.id)
       .flatMap(f => f.sources.map(s => s.messageId));
     const related = events.related(factContext.scope, [...new Set(ids)]);
-    return rows.filter(f => currentFact(f) && !redundantPlan(f, related));
+    const focus=focusFor(query);
+    return rows.filter(f => automaticFact(f, now) && !redundantPlan(f, related) && (!safety.read||focus.fact(f)));
   }
-  function exclusions(historical = false, state = load()) {
-    return correctionMask(root ?? DATA_DIR, accountId, state.notes,
-      [...factContext.store.retiredSources(factContext.scope, historical), ...events.correctionSources(factContext.scope)]);
+  function exclusions(historical = false, state = load(), peerId?:string, directory=root, guard=view?.snapshot(), writing=false) {
+    const strict=writing?safety.write:safety.read;
+    const mask=correctionMask(root ?? DATA_DIR, accountId, state.notes,
+      [...factContext.store.retiredSources(factContext.scope, historical&&!strict,strict), ...events.correctionSources(factContext.scope),
+        ...(strict?events.forgottenSources(factContext.scope):[])]);
+    const overlay=strict&&!writing?corrections():undefined;
+    const speech=overlay?.speech??(strict&&writing?speechRules(root??DATA_DIR,factContext.scope,accountId):undefined);
+    // Automatic recall drops only archived utterances. Historical lookup
+    // retains them. None of these sources may seed a new durable assertion.
+    // Do not promote a usage limit to a room-wide privacy barrier.
+    // In particular, a new message quoting old speech is still a new turn.
+    function omit(id?:string){
+      const use=speech?.use(id);
+      return !!use&&(writing||(!historical&&use!=='context'));
+    }
+    if(overlay&&!historical)for(const id of overlay.blocked)mask.blocked.add(id);
+    const ids=strict?[...new Set([...mask.blocked,...guard?.blocked??[]])]:[];
+    const aliases=ids.length&&peerId?createConversationStore(accountId,peerId,directory).byIds(ids):[];
+    const filter=sourceFilter(mask,strict,state.forgotten??[],aliases,guard?.blocked);
+    // The same evidence can be indexed as raw chat, a note and a fact.
+    // Restrict only supplementary retrieval, never the live incoming turn,
+    // consolidation, explicit archives or the allowed structured fact itself.
+    const rawIds=new Set(overlay&&!historical?[...overlay.edits.observationIds,
+      ...factContext.store.observationSources(factContext.scope)]:[]);
+    if(rawIds.size&&peerId){
+      for(const row of createConversationStore(accountId,peerId,directory).byIds([...rawIds])){
+        const p=row.payload as any;
+        for(const id of [p?.desktopSourceId,p?.roomEventId])if(id)rawIds.add(id);
+      }
+    }
+    function rawAllowed(row:{id:string;payload?:unknown;replyTo?:unknown}){
+      const p=row.payload as any;
+      return ![row.id,p?.desktopSourceId,p?.roomEventId,(row.replyTo as any)?.sourceId,
+        p?.replyTo?.sourceId,p?.chatContext?.replyTo?.sourceId].some(id=>id&&rawIds.has(id));
+    }
+    function label<T extends {id:string}>(row:T){return speech?speech.label(row):row;}
+    return {...filter,overlay,rawAllowed,label,
+      hidden:(id?:string)=>filter.hidden(id)||omit(id),
+      message:(row:Parameters<typeof filter.message>[0])=>filter.message(row)&&!omit(row.id),
+      allowed:(source:Parameters<typeof filter.allowed>[0])=>filter.allowed(source)&&!omit(source.messageId),
+      note:(n:Parameters<typeof filter.note>[0])=>filter.note(n)&&!omit(n.source?.messageId)&&!n.priorSources?.some(s=>omit(s.messageId))&&(!overlay||overlay.note(n))&&(!n.source||!rawIds.has(n.source.messageId))&&!(n.priorSources??[]).some(s=>rawIds.has(s.messageId))};
+  }
+  // Cross-room history has already passed the membership check. Apply the
+  // source room's corrections too, without borrowing the private chat's IDs.
+  function publicHistory(context:ReturnType<ReturnType<typeof createCrossConversation>['publicContext']>) {
+    if(!safety.read||!person||!context.rooms.length)return context;
+    const contacts=loadDesktopConfig().contacts;
+    return {...context,rooms:context.rooms.flatMap(room=>{
+      const contact=contacts.find(c=>c.kind==='group'&&c.username===room.roomId);
+      if(!contact||isFishingRoom(accountId,room.roomId))return [];
+      const id=desktopScopeId(person.accountId,'group',room.roomId,person.actorId);
+      const owner=createMemoryStore(id,root,{...person,audience:room.roomId});
+      const mask=owner.exclusions(false,undefined,contact.peerId);
+      const checked=visibleRoom(room,row=>mask.message(row)&&mask.rawAllowed(row));
+      return checked.messages.length?[{...checked,messages:checked.messages.map(mask.label),participation:room.participation.filter(e=>!mask.hidden(e.sourceId))}]:[];
+    })};
   }
   function factNote(row:StoredMemoryFact):Note {
     return {id:row.attribute.startsWith('legacy:') ? row.attribute.slice(7) : row.id,factRecordId:row.id,kind:'fact',text:row.value,updatedAt:row.recordedAt,
@@ -249,54 +363,112 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
       if (maintain) index.maintenance();
       return { ...result, elapsedMs: performance.now() - started };
     }
-    function validate(documents: MemoryDocument[], historical = false, shown?: ReturnType<typeof presented>): MemoryDocument[] {
+    function validate(query:string,documents: MemoryDocument[], historical = false, shown?: ReturnType<typeof presented>, display?: ChatLines): MemoryDocument[] {
       const state = load(), forgotten = state.forgotten ?? [];
       const guard=view?.snapshot();
-      const mask = exclusions(historical, state);
+      const mask = exclusions(historical,state,peerId,conversationDirectory,guard);
+      const now = Date.now();
+      const focus=focusFor(query);
+      const narrow=safety.read&&!historical&&factContext.scope.kind==='group';
       const planIds = documents.filter(d => d.provenance === 'plan').flatMap(d => d.sourceIds);
       const related = events.related(factContext.scope, [...new Set(planIds)]);
+      // Revalidate selected journal references in one read. A reclassified
+      // source may still be present in an old vector, fact or summary.
+      const cited=safety.read?[...new Set([...documents.flatMap(d=>d.sourceIds),...mask.overlay?.edits.extraIds??[]])]:[];
+      const live=new Map((cited.length?journal.byIds(cited):[]).map(r=>[r.id,r]));
+      const eligible=(id:string)=>{
+        const row=live.get(id);
+        return row ? row.seq>after && row.profile==='companion' && isLongTermMemorySource(row)
+          && mask.message(row) && (!guard||guard.message(row)) : !id.startsWith('in:');
+      };
       const ids = [...new Set(documents.filter(d => d.id.startsWith('chat:')).flatMap(d => d.sourceIds))];
-      const rows = ids.length ? journal.byIds(ids) : [];
+      const stale=new Set<string>();
+      if(safety.read&&!historical&&ids.length){
+        for(const raw of factContext.store.plansForMessages(factContext.scope,ids)){
+          const f=mask.overlay?.fact(raw);
+          if(!f||!automaticFact(f,now))for(const source of raw.sources)stale.add(source.messageId);
+        }
+        for(const raw of events.related(factContext.scope,ids)){
+          const e=mask.overlay?.edits.event(raw)??raw;
+          if(raw.state==='planned'&&(e.state!=='planned'||expiredEvent(e,now)))
+            for(const source of raw.sources)stale.add(source.messageId);
+        }
+      }
+      const rows = safety.read ? [...live.values()] : ids.length ? journal.byIds(ids) : [];
       const byId = new Map(rows.map(row => [row.id, row]));
       return documents.flatMap(doc => {
         if (!mask.document(doc)) return [];
+        if(safety.read && !doc.id.startsWith('chat:') && !doc.sourceIds.every(eligible))return [];
         if (guard && !doc.id.startsWith('chat:') && !guard.eligible(doc)) return [];
         if (doc.id.startsWith('fact:')) {
+          let projected:StoredMemoryFact|undefined;
           const current = factContext.store.documents({ scope: factContext.scope, ids: [doc.id.slice(5)] },
-            f => currentFact(f) && !redundantPlan(f, related))[0];
-          return current && (!guard || (current.revision===doc.revision && current.text===doc.text)) ? [current] : [];
+            raw => {
+              const f=mask.overlay?mask.overlay.fact(raw):raw;
+              if(f!==raw)projected=f;
+              return !!f && automaticFact(f,now) && (!narrow||focus.fact(f)) && (!safety.read || f.sources.every(mask.allowed))
+                && !redundantPlan(f,related);
+            })[0];
+          if(!current||((guard||safety.read)&&(current.revision!==doc.revision||current.text!==doc.text)))return [];
+          if(!projected)return [current];
+          const f=projected;
+          return [{...current,text:`${f.subjectName??f.subjectId} ${f.attribute}：${f.value}`,
+            provenance:f.assertion,expiresAt:f.validTo}];
         }
         if (doc.id.startsWith('note:')) {
           const note = state.notes.find(row => row.id === doc.id.slice(5));
-          if (!note || !mask.note(note) || (guard && (!allowedNote(note,guard)||note.updatedAt!==doc.revision)) || (note.expiresAt && Date.parse(note.expiresAt) <= Date.now())) return [];
-          return [{ ...doc, text: note.text, revision: note.updatedAt, at: Date.parse(note.updatedAt) }];
+          if (!note || !mask.note(note) || (narrow&&!focus.relevant(note.text)) || (safety.read && (note.updatedAt!==doc.revision || note.text!==doc.text ||
+              note.kind==='task' || note.kind==='fact' || note.source && !doc.sourceIds.includes(note.source.messageId))) || (guard && (!allowedNote(note,guard)||note.updatedAt!==doc.revision)) || (note.expiresAt && Date.parse(note.expiresAt) <= Date.now())) return [];
+          const shown = noteView(note);
+          return [{ ...doc, kind:shown.kind, text:shown.text,
+            provenance:shown !== note ? 'delivered_speech' : doc.provenance,
+            revision:note.updatedAt, at:Date.parse(note.updatedAt) }];
         }
         if (doc.id.startsWith('event:')) {
-          const event = events.get(doc.id.slice(6), factContext.scope);
-          if (!event || (!historical && expiredEvent(event)) || (guard && eventDocument(event).revision!==doc.revision) || event.sources.some(source => redactForgotten(source.quote, forgotten, Date.parse(source.at)) !== source.quote)) return [];
-          const sourceRows = journal.byIds(event.sources.map(source => source.messageId));
-          if (sourceRows.some(row => row.seq <= after || !isLongTermMemorySource(row))) return [];
-          return [eventDocument(event)];
+          const original=events.get(doc.id.slice(6),factContext.scope);
+          const event=original&&mask.overlay?mask.overlay.edits.event(original):original;
+          if (!event || (narrow&&!focus.relevant(event.title+' '+event.detail)) || !visibleEvent(event, historical, now) || ((guard||safety.read) && eventDocument(event).revision!==doc.revision) || event.sources.some(source => redactForgotten(source.quote, forgotten, Date.parse(source.at)) !== source.quote)) return [];
+          if(safety.read && event.sources.some(s=>!eligible(s.messageId)))return [];
+          const sourceRows = safety.read?[]:journal.byIds(event.sources.map(source => source.messageId));
+          if (sourceRows.some(row => row.seq <= after || !isLongTermMemorySource(row)||(safety.read&&!mask.message(row)))) return [];
+          const projected=eventDocument(event);
+          if(safety.read){
+            if(!event.sources.every(mask.allowed))return [];
+            if (historical && !usable(eventAuthority(event, now), 'automatic'))
+              projected.provenance = 'historical_context_only';
+            if(!('happenedAt' in eventView(event))){
+              const value=JSON.parse(projected.text);delete value.happenedAt;projected.text=JSON.stringify(value);
+            }
+          }
+          return [projected];
         }
         if (doc.id.startsWith('summary:')) {
           const summary = events.summaries(factContext.scope).find(row => row.id === doc.id.slice(8));
-          if (!summary) return [];
+          if (!summary||summary.events.some(ref=>mask.overlay?.edits.targets.includes(ref.id))) return [];
           const originals = summary.events.map(ref => events.get(ref.id, factContext.scope)!);
-          if (originals.some(event => !event || (!historical && expiredEvent(event)) || event.sources.some(source => mask.blocked.has(source.messageId) || redactForgotten(source.quote, forgotten, Date.parse(source.at)) !== source.quote))) return [];
+          if (originals.some((event,i) => !event || event.revision!==summary.events[i].revision || !visibleEvent(event, historical, now)
+            || (safety.read && !usable(eventAuthority(event, now), 'summary')) || event.sources.some(source => mask.blocked.has(source.messageId) || redactForgotten(source.quote, forgotten, Date.parse(source.at)) !== source.quote))) return [];
           const checked=summaryDocument(summary, originals);
+          if(safety.read && (!mask.document(checked) || checked.revision!==doc.revision || checked.text!==doc.text ||
+              !checked.sourceIds.every(eligible)))return [];
+          if(safety.read && originals.some(e=>!usable(eventAuthority(e,now),'automatic')))
+            checked.provenance='historical_context_only';
           return !guard || (guard.eligible(checked)&&checked.text===doc.text)?[checked]:[];
         }
         if (doc.id.startsWith('chat:')) {
           const sources = doc.sourceIds.flatMap(id => byId.get(id) ?? []);
-          if (sources.length !== doc.sourceIds.length || sources.some(row => row.seq <= after || row.profile !== 'companion'
-            || !isLongTermMemorySource(row)
-            || !doc.text.includes(redactForgotten(row.text, forgotten, row.at).slice(0, 2200)))) return [];
+          const matches=(row:ConversationMessage)=>row.seq>after && row.profile==='companion'
+            && isLongTermMemorySource(row) && doc.text.includes(redactForgotten(row.text,forgotten,row.at).slice(0,2200));
+          if (!safety.read && (sources.length !== doc.sourceIds.length || !sources.every(matches)))return [];
           // A correction can affect one message inside a multi-speaker chunk.
-          const visible = sources.filter(row => mask.message(row) && (!guard || guard.message(row))
+          const visible = sources.filter(row => !stale.has(row.id) && mask.rawAllowed(row) && (!narrow||focus.relevant(row.text)) && matches(row) && mask.message(row) && (!guard || guard.message(row))
             && !shown?.sources.has(row.id) && !placeholder(redactForgotten(row.text, forgotten, row.at)));
-          const pieces = chatDocuments(visible, forgotten);
+          const lines:ChatLine[]|undefined=display?[]:undefined;
+          const safeRows=historical&&mask.overlay?visible.map(mask.overlay.history):visible;
+          const pieces = chatDocuments(safeRows, forgotten, lines,mask.overlay?.speech.use);
+          if(lines)display!.set(doc.id,lines);
           if (!pieces.length) return [];
-          const checked = { ...doc, text: pieces.map(p => p.text).join('\n'), sourceIds: pieces.flatMap(p => p.sourceIds) };
+          const checked = { ...doc, ...(safety.read?{at:pieces.at(-1)!.at}:{}), text: pieces.map(p => p.text).join('\n'), sourceIds: pieces.flatMap(p => p.sourceIds) };
           return !guard || guard.eligible(checked) ? [checked] : [];
         }
         return [];
@@ -327,16 +499,20 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
       return reconcileChanges(queues,signal,apply,alert);
     }
     return { ...index, reconcile:revisions?reconcile:undefined, refresh: () => refresh(),
-      search: (query: string, options: NonNullable<Parameters<typeof index.search>[1]> & { historical?: boolean } = {}) =>
-        index.search(query, { ...options, validate: docs => validate(docs, options.historical, options.shown) }),
+      search: (query: string, options: NonNullable<Parameters<typeof index.search>[1]> & { historical?: boolean; display?:ChatLines } = {}) =>
+        index.search(query, { ...options, validate: docs => validate(query,docs, options.historical, options.shown,options.display) }),
       index: async (...args: Parameters<typeof index.index>) => { refresh(false); return index.index(...args); },
     };
   }
-  function recallEvents(query: string, history = false) {
+  function recallEvents(query: string, history = false, mask=safety.read?exclusions(history):undefined) {
     const forgotten = load().forgotten ?? [];
     const guard=view?.snapshot();
+    const now = Date.now();
+    const focus=safety.read&&!history&&factContext.scope.kind==='group'?focusFor(query):undefined;
     return events.candidates(factContext.scope, query, { history, limit: 12 })
-      .filter(event => history || !expiredEvent(event))
+      .map(event=>mask?.overlay?.edits.event(event)??event)
+      .filter(event=>!focus||focus.relevant(event.title+' '+event.detail+' '+event.sources.map(s=>s.quote).join(' ')))
+      .filter(event => (!mask||event.sources.every(mask.allowed))&&visibleEvent(event, history, now))
       .filter(event=>!guard||guard.eligible(eventDocument(event)))
       .filter(event => event.sources.every(source => redactForgotten(source.quote, forgotten, Date.parse(source.at)) === source.quote)).slice(0, 4);
   }
@@ -364,7 +540,7 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
       throw error;
     }
   }
-  function save(state: MemoryState) {
+  function save(state: MemoryState, window?: ConsolidationWindow) {
     requireRevisionWriter(revisions);
     // Expiring observations leave the hot state; their source messages remain in
     // the journal. Fact evidence is stored independently in SQLite.
@@ -373,15 +549,15 @@ export function createMemoryStore(accountId: string, root?: string, person?:Pers
       state.forgotten=state.forgotten.map(protectForgotten);
       state.notes=state.notes.filter(note=>redactForgotten(note.text,state.forgotten!,Date.parse(note.updatedAt))===note.text);
     }
-    if(revisions?.forward){
-      const cut=revisions.forward;
+    if(revisions?.forward || window){
+      const since=Math.max(revisions?.forward?.since ?? 0,window?.since ?? 0);
       // Preserve the original projections even if normal retention would expire them.
-      const frozen=load().notes.filter(n=>!(Date.parse(n.updatedAt)>cut.since));
+      const frozen=load().notes.filter(n=>!(Date.parse(n.updatedAt)>since));
       const ids=new Set(frozen.map(n=>n.id));
       state.notes=[...frozen,...state.notes.filter(n=>!ids.has(n.id))];
     }
     atomicJson(statePath, state);
-    importFacts(state);
+    if (!window) importFacts(state);
     if (!root && scope === 'companion') memoryIndexChanges.emit('changed', accountId);
   }
   function archive(session: Session, reason: string) {
@@ -504,7 +680,8 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
       return { text, data: undefined, metadata: { recalledMemoryIds: notes.map(note => note.id), stateKeys: [] as string[], roleMode: 'assistant', contextBytes: Buffer.byteLength(text) } };
     }
     const mask = suppliedMask ?? exclusions(false, state);
-    state.notes = state.notes.filter(mask.note);
+    state.notes=state.notes.filter(n=>mask.note(n)&&(!safety.read||!n.expiresAt||Date.parse(n.expiresAt)>Date.now()));
+    if(mask.restricted){state.recent=[];state.handoff='';}
     interaction.observe(user);
     const previousState = interaction.snapshot();
     const currentState = companion ? { mode: 'character', relationship: relationshipContext(peerId) }
@@ -514,14 +691,16 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
     let bytes = 0;
     const factQuery = /上次|刚才|之前|那家|那件|那次|那个|这个|那里|那边|继续|后来|结果|还用|昨天|这次|又/u.test(user)
       ? `${user} ${topic ?? ''} ${redactForgotten(state.recent.at(-1)?.user.slice(0, 180) ?? '', state.forgotten ?? [])}` : user;
-    const facts=recallFacts(factQuery,extraScopes,8,relatedPersonIds).map(row => row.attribute.startsWith('legacy:') ? {
+    const facts=recallFacts(factQuery,extraScopes,8,relatedPersonIds).filter(f=>!safety.read||f.sources.every(mask.allowed))
+      .map(f=>safety.read&&f.priorSources?{...f,priorSources:f.priorSources.filter(mask.allowed)}:f)
+      .map(row => row.attribute.startsWith('legacy:') ? {
       ...row, value: clip(row.value, 900), source: { ...row.source, quote: clip(row.source.quote, 300) },
       sources: [{ ...row.source, quote: clip(row.source.quote, 300) }],
       priorSources: row.priorSources?.slice(0, 3).map(source => ({ ...source, quote: clip(source.quote, 300) })), excerpt: true,
     } : row);
     for (const note of rankMemories(companion ? state.notes.filter(note => note.kind !== 'task'&&note.kind!=='fact' && memoryStrength(note) >= 0.08) : state.notes.filter(note => note.kind !== 'fact'), user, Date.now(), { topic,
       recentUser: state.recent.at(-1)?.user.slice(0, 500), pinnedIds: state.pinnedIds })) {
-      const shown = compactNote(note, user);
+      const shown = compactNote(noteView(note), user);
       const size = Buffer.byteLength(JSON.stringify(shown));
       if (bytes + size > 7500) continue;
       relevant.push(shown); bytes += size;
@@ -529,9 +708,16 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
     }
     // Pending items remain available for consolidation and explicit history,
     // but unrelated open plans should not be attached to every small talk turn.
-    const eventMemories = trivialMemoryQuery(user) ? [] : recallEvents(user).filter(event =>
+    const eventMemories = trivialMemoryQuery(user) ? [] : recallEvents(user,false,safety.read?mask:undefined).filter(event =>
       rankMemories([{ id: event.id, kind: 'event', text: [event.title, event.detail, ...event.sources.map(s => s.quote)].join(' ') }], user).length
-      || (event.participants.includes(factContext.ownSubject) && /那件事|那个计划|原计划|什么安排|改期|之前约|后来怎么样/u.test(user)));
+      || (event.participants.includes(factContext.ownSubject) && /那件事|那个计划|原计划|什么安排|改期|之前约|后来怎么样/u.test(user)))
+      .map(event=>safety.read?eventView(event):event);
+    if(safety.read && peerId) {
+      const allowed=citations(peerId,[...facts,...eventMemories,...relevant]);
+      for(const rows of [facts,eventMemories,relevant])
+        for(let i=rows.length-1;i>=0;i--)if(!allowed(rows[i]))rows.splice(i,1);
+    }
+    if(safety.read)facts.splice(0,facts.length,...combineObservations(facts));
     const memoryBytes = () => Buffer.byteLength(JSON.stringify({ facts, notes: relevant, events: eventMemories }));
     for (const rows of [relevant, eventMemories, facts]) while (rows.length && memoryBytes() > 7500) rows.pop();
     const compactState: Record<string, unknown> = {};
@@ -618,7 +804,7 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
   }
   // Background consolidation only commits records with an actual transport
   // receipt. An assistant draft or cancelled reply can never become a memory.
-  function applyDelivered(upsert: any[], messages: ConversationMessage[]) {
+  function applyDelivered(upsert: any[], messages: ConversationMessage[], window?: ConsolidationWindow) {
     if (!Array.isArray(upsert) || upsert.length > 12) throw new Error('记忆更新格式错误');
     const state = load();
     const notes = new Map(state.notes.map(note => [note.id, note]));
@@ -629,12 +815,19 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
         || typeof item.text !== 'string' || !item.text.trim() || item.text.length > 1000
         || typeof item.evidence !== 'string' || !item.evidence.trim() || !source?.text.includes(item.evidence) || !isLongTermMemorySource(source)
         || (['fact', 'observation'].includes(item.kind) && source.direction !== 'in')) throw new Error('记忆缺少真实消息依据');
+      if (safety.write && source.direction === 'out'
+        && (item.kind !== 'exchange' || item.fact || messageOrigin(source, item.evidence) !== 'speech'))
+        throw Error('Outgoing speech can only support an exchange');
       const scope = item.fact ? factScope(item.fact) : undefined;
       if (state.forgotten?.some(old => old.id === item.id || sameFact(old.fact, scope)
         || (source.at <= Date.parse(old.at) && redactForgotten(item.evidence, [old], source.at) !== item.evidence)
         || (!old.fact && (source.at <= Date.parse(old.at) || !scope)
           && suppressedByForgetting(item.text + '\n' + item.evidence, [old.text])))) continue;
       const previous = notes.get(item.id);
+      if (window && (!(source.at>window.since) || (previous && !(Date.parse(previous.updatedAt)>window.since))))
+        throw Error('Historical note is read-only');
+      if(safety.write&&source.direction==='out'&&previous&&(previous.kind!=='exchange'||previous.source?.speaker!=='assistant'))
+        throw Error('A reply cannot overwrite another source');
       if(revisions?.forward && (!(source.at>revisions.forward.since) ||
           (previous && !(Date.parse(previous.updatedAt)>revisions.forward.since))))throw Error('Historical note is read-only');
       if (previous?.fact && scope && !sameFact(previous.fact, scope)) throw new Error('更正不能将原事实转移给另一个主体或属性');
@@ -653,7 +846,7 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
         source: citation, ...(priorSources ? { priorSources } : {}) });
       applied.push(notes.get(item.id)!);
     }
-    state.notes = [...notes.values()]; save(state);
+    state.notes = [...notes.values()]; save(state,window);
     return applied;
   }
   function remember(id: string, evidence: string, messageId: string, at = Date.now()) {
@@ -663,13 +856,14 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
     applyDelivered([{ id, kind: 'fact', text: evidence, evidence, messageId }],
       [{ id: messageId, seq: 0, at, direction: 'in', text: evidence, payload: {} }]);
   }
-  function rememberFacts(facts: AtomicFact[], sources: ConversationMessage[], explicit = true) {
+  function rememberFacts(facts: AtomicFact[], sources: ConversationMessage[], explicit = true, window?: ConsolidationWindow) {
     if (!Array.isArray(facts) || !facts.length || facts.length > 12) throw new Error('每次记忆1至12项独立事实');
-    const state = load();importFacts(state);
+    const state = load();if(!window)importFacts(state);
     const ids = new Set<string>();
     const updates = facts.map(input => {
       if (typeof input.evidence !== 'string' || !input.evidence.trim() || input.evidence.length > 500) throw new Error('事实需要简短连续原话');
-      const matches = sources.filter(row => row.direction === 'in' && isLongTermMemorySource(row) && row.text.includes(input.evidence));
+      const matches = sources.filter(row => isLongTermMemorySource(row) &&
+        (safety.write ? messageOrigin(row,input.evidence) === 'firsthand' : row.direction === 'in' && row.text.includes(input.evidence)));
       if (factContext.scope.kind === 'group') {
         const actors = new Set(matches.map(row => (row.payload as any)?.chatContext?.actorId));
         if (actors.size !== 1 || !actors.has(person?.actorId) || matches.some(row => {
@@ -687,6 +881,8 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
       if (input.id && !previous) throw Error('更正需要已有记忆的编号');
       if (input.id && previous && (!previous.fact || !sameFact(previous.fact, scope))) throw new Error('更正请复用相同主体、属性的事实；旧复合记录需要先拆分');
       const id=previous?.id??factId(scope);
+      if (window && (!(source.at>window.since) || state.notes.some(n => n.id===id && !(Date.parse(n.updatedAt)>window.since))))
+        throw Error('Historical note is read-only');
       if(ids.has(id))throw new Error('同一事实本次只能更新一次');ids.add(id);
       const speakerId=factContext.speaker(source);
       // Someone else's statement is evidence of a report, not a silent update
@@ -715,7 +911,7 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
         importance:input.importance ?? (explicit ? 0.9 : 0.6),changeKind:input.changeKind,expectedRevision:input.expectedRevision,
         legacyId:id,allowReintroduce:explicit,source:{messageId:source.id,at:new Date(source.at).toISOString(),quote:input.evidence,speakerId}};
       if(revisions&&explicit&&mutation.changeKind==='correction')factContext.store.reserveCorrection(mutation);
-      const written=factContext.store.upsert(mutation);
+      const written=factContext.store.upsert(mutation,window);
       if(written.action==='suppressed')throw new Error('事实尚未保存：已遗忘的旧事实不能重新导入');
       return { id, kind: 'fact', fact: scope, text: input.evidence, evidence: input.evidence, messageId: source.id,factRecordId:written.fact.id };
     });
@@ -727,22 +923,22 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
       const notes=visible.map(item=>({id:item.id,kind:'fact' as const,text:item.text,fact:item.fact,factRecordId:item.factRecordId,
         updatedAt:new Date(now).toISOString(),source:{speaker:'user' as const,messageId:item.messageId,at:new Date(sources.find(s=>s.id===item.messageId)!.at).toISOString(),quote:item.evidence}}));
       state.notes.push(...notes);
-      save(state);
+      save(state,window);
       if(notes.length!==updates.length && explicit)throw Error('记录未确认为当前事实');
       return notes;
     }
     if (explicit) {
       // Relearning one fact never revives the other facts in an old paragraph.
       state.forgotten = state.forgotten?.filter(old => !updates.some(item => old.id === item.id || sameFact(old.fact, item.fact)));
-      save(state);
+      save(state,window);
     }
-    applyDelivered(updates, sources);
+    applyDelivered(updates, sources, window);
     const savedState=load();
     for(const item of updates) {
       const note=savedState.notes.find(row=>row.id===item.id);
       if(note) {note.factRecordId=item.factRecordId;note.priorSources=note.priorSources?.slice(-8);}
     }
-    save(savedState);
+    save(savedState,window);
     const persisted = savedState.notes;
     return updates.map(item => {
       const note = persisted.find(note => note.id === item.id && note.text === item.evidence);
@@ -802,16 +998,19 @@ upsert每轮最多20条，每条2000字符；长期记忆持续保存，每轮�
     return replacements.map(note => notes.get(note.id)!);
   }
   return { dir, load, save, archive: locked(archive), record: locked(record), instructions, context, prepareTurn, turnContext, searchHistory,
-    deliveryEvidence:(facts?:CharacterTurnFacts,tools=false)=>factContext.policy?
+    consistency,citations,
+    deliveryEvidence:(facts?:CharacterTurnFacts,tools=false,peer?:string)=>safety.read?
+      bindScopedMemory(snapshotScope(peer),factContext.ownSubject,facts,tools,factContext.policy):factContext.policy?
       bindMemory(accountId,root??DATA_DIR,factContext.policy,facts,tools):undefined,
-    view,resetContext,factContext,recallFacts,selectFacts,exclusions,person,events,recallEvents,importFacts,
+    view,safety,publicHistory,resetContext,corrections,factContext,recallFacts,selectFacts,projectFacts,exclusions,person,events,recallEvents,importFacts,
     clearRecent: locked(clearRecent), forget: locked(forget), applyDelivered: locked(applyDelivered), remember: locked(remember),
     rememberFacts: locked(rememberFacts), forgetFacts: locked(forgetFacts), splitFact: locked(splitFact), continuity, relationship, relationshipContext, get life() { return life(); }, character, semantic, socialSnapshot, socialInspect, socialObserve,
     recall: (query: string) => {
       const state = load(), mask = exclusions(false, state);
-      return [...selectFacts(factContext.store.search({scope:factContext.scope,query,limit:5})).map(factNote),
-        ...rankMemories(state.notes.filter(note=>note.kind!=='fact' && mask.note(note) && allowedNote(note)), query)
-          .slice(0, 5).map(note => compactNote(note, query))].slice(0,8);
+      return [...selectFacts(factContext.store.search({scope:factContext.scope,query,limit:5}),query).filter(f=>
+          !safety.read || f.sources.every(mask.allowed)).map(factNote),
+        ...rankMemories(state.notes.filter(note=>note.kind!=='fact' && (!safety.read||!note.expiresAt||Date.parse(note.expiresAt)>Date.now()) && mask.note(note) && allowedNote(note)), query)
+          .slice(0, 5).map(note => compactNote(noteView(note), query))].slice(0,8);
     } };
 }
 export function rotationReason(session: Session): string | undefined {
@@ -829,14 +1028,19 @@ export async function runWithMemory(
   persist: () => void, runner: typeof runCodex = runCodex,
 ): Promise<CodexRunResult> {
   const guard=options.profile==='companion'?memory.view?.snapshot():undefined;
-  if(guard){
-    const fence=revisionFence(guard.fence,options.conversation?.after);
-    if(session.memoryFence!==fence)memory.resetContext(session,fence);
-    if(guard.restricted){
-      const room=options.roomContext;
-      options={...options,referencedContext:undefined,turnContext:undefined,
-        roomContext:room?{...room,messages:room.messages.filter(m=>guard.message(m))}:undefined};
-    }
+  const early=options.profile==='companion'&&memory.safety.read
+    ?memory.exclusions(false,undefined,options.conversation?.peerId,undefined,guard):undefined;
+  const initial=early?memory.consistency(options.conversation?.peerId):undefined;
+  if(guard||initial||early?.restricted||early&&session.memoryFence){
+    const fence=revisionFence((guard?.fence??'')+(early?.fence??'')+(initial?.fence??''),options.conversation?.after);
+    if(!session.memoryFence && initial && !guard && !early?.restricted)session.memoryFence=fence;
+    else if(session.memoryFence!==fence)memory.resetContext(session,fence);
+  }
+  if(guard?.restricted||early?.restricted||early?.overlay?.speech.active.length){
+    const room=options.roomContext;
+    const visible=room?visibleRoom(room,m=>(!guard||guard.message(m))&&(!early||early.message(m))):undefined;
+    options={...options,...(guard?.restricted||early?.restricted?{referencedContext:undefined}:{}),turnContext:undefined,
+      roomContext:visible&&early?{...visible,messages:visible.messages.map(early.label)}:visible};
   }
   const targetLlm = options.llmFingerprint ?? 'codex';
   if (session.threadId && (session.contextLlm ?? 'codex') !== targetLlm) {
@@ -882,7 +1086,7 @@ export async function runWithMemory(
       if(config.accountId===person.accountId&&(person.platform??'wechat')==='wechat') {
         const routing=createCrossConversation(config);
         const context={kind:'private' as const,conversationId:person.actorId,conversationName:'私聊',actorId:person.actorId,actorName:person.actorId};
-        crossPublic=routing.publicContext({context,query:options.prompt});
+        crossPublic=memory.publicHistory(routing.publicContext({context,query:options.prompt}));
         sharedScopes=routing.sharedGroups(context).map(row=>row.scope);
       }
     } catch(error) {logger.warn('Public conversation continuation unavailable',{error:String(error).slice(0,160)});}
@@ -891,15 +1095,19 @@ export async function runWithMemory(
   const relatedPeople=memory.factContext.relatedPeople(options.roomContext);
   const conversation = options.conversation ? createConversationStore(options.conversation.accountId, options.conversation.peerId) : undefined;
   const explicitRecall = needsPastMemory(options.prompt);
-  const mask = companion ? memory.exclusions(explicitRecall) : undefined;
+  const mask = companion ? early??memory.exclusions(explicitRecall) : undefined;
   const visible = (row: ConversationMessage) => (!guard || guard.message(row)) && (!mask || mask.message(row));
   const recentTopics = conversation?.recent(8, 'companion').filter(row => visible(row) && row.seq > (options.conversation?.after ?? 0)
     && !options.conversation?.messageIds?.includes(row.id)).slice(-3).map(row => row.text.slice(0, 180)).join(' ') ?? '';
   const retrievalQuery = /那家|那件|那次|那个|那里|那边|又|明天的事|上次|后来|继续/u.test(options.prompt)
     ? `${options.prompt}\n近期话题：${redactForgotten(recentTopics, memory.load().forgotten ?? [])}`.slice(0, 2000) : options.prompt;
+  const c=options.conversation;
+  const mode=companion&&c&&!isFishingRoom(c.accountId,c.roomId)&&(!c.person?.platform||c.person.platform==='wechat')
+    ? timeMode(c.accountId,c.roomId,c.peerId) : undefined;
+  const display:ChatLines|undefined=mode?new Map():undefined;
   const shown = presented([], [], []);
   const retrieval = coreV6 && options.conversation && !trivialMemoryQuery(options.prompt)
-    ? memory.semantic(options.conversation.peerId, options.conversation.after).search(retrievalQuery, { signal: options.signal, force: explicitRecall, historical: explicitRecall, shown })
+    ? memory.semantic(options.conversation.peerId, options.conversation.after).search(retrievalQuery, { signal: options.signal, force: explicitRecall, historical: explicitRecall, shown, display })
       .catch(error => { logger.warn('Semantic memory unavailable; using local facts', { error: error instanceof Error ? error.name : 'unknown' }); return undefined; })
     : undefined;
   const turnQuery = retrievalQuery === options.prompt ? query : `${query}\n${retrievalQuery.slice(options.prompt.length)}`;
@@ -910,7 +1118,7 @@ export async function runWithMemory(
   // A stateless draft cannot see deltas cached by the native tool thread.
   const contextThread = options.fullConversationInput ? undefined : session.threadId;
   const supplement = options.conversation?.roomId?undefined:conversation?.prepare(contextThread, options.conversation?.messageIds,
-    options.conversation?.after, memory.load().forgotten, options.profile === 'work' ? 'work' : companion ? 'companion' : undefined,visible);
+    options.conversation?.after, memory.load().forgotten, options.profile === 'work' ? 'work' : companion ? 'companion' : undefined,visible,!!mode);
   let retrieved = '';
   let recalledFacts: unknown[] | undefined;
   const recalled = await retrieval;
@@ -927,13 +1135,13 @@ export async function runWithMemory(
   const delivered = companion && conversation ? [
     ...conversation.recentMedia(3, options.conversation?.after, 'self', 'companion'),
     ...conversation.recentMedia(2, options.conversation?.after, 'expression', 'companion'),
-  ].sort((a, b) => Number(a.seq) - Number(b.seq)) : [];
+  ].filter(row=>!early||!early.hidden(String(row.id))).sort((a, b) => Number(a.seq) - Number(b.seq)) : [];
   const recent = companion ? conversation?.recent(40, 'companion').filter(visible) ?? [] : [];
   const sentMedia = delivered.length ? deliveredSceneContext(delivered, recent, options.conversation?.messageIds) : undefined;
   // The delivered WeChat journal is the source for short-term continuity. The
   // older generated transcript is only a fallback, never a second history dump.
-  const bootstrap = contextThread || supplement?.text ? '' : memory.context();
-  const clock = companion ? continuityContext(memory.continuity, recent, options.conversation?.messageIds) : undefined;
+  const bootstrap = early || contextThread || supplement?.text ? '' : memory.context();
+  const clock = companion ? continuityContext(memory.continuity, recent, options.conversation?.messageIds,Date.now(),early?.allowed) : undefined;
   const previousLifeTopic = recent?.filter(row=>row.direction==='out').at(-1)?.text?.slice(0,120) ?? '';
   const world = companion ? memory.life.chatSnapshot(memory.dir, options.prompt, previousLifeTopic) : undefined;
   const pendingImages=companion&&options.conversation?pendingImageContext(options.conversation.accountId,options.conversation.peerId,undefined,Date.now(),
@@ -945,9 +1153,9 @@ export async function runWithMemory(
   const inputMedia=(row:any)=>row.payload?.localMedia?.kind==='image'?row.payload.localMedia.localPath
     :row.payload?.desktopMedia?.kind==='image'?row.payload.desktopMedia.localPath:undefined;
   const wantsPreviousImage=companion&&!options.images?.length&&/图片|照片|这是谁|那是谁|这.{0,4}谁|认得|认不|看看这|上一张|那张|这张|刚才那/u.test(options.prompt);
-  const quoted=currentInputs.map(row=>(row.payload as any)?.replyTo?.media?.localPath).filter((p):p is string=>!!p&&existsSync(p));
+  const quoted=currentInputs.filter(row=>!early||visible(row)).map(row=>(row.payload as any)?.replyTo?.media?.localPath).filter((p):p is string=>!!p&&existsSync(p));
   const previous=wantsPreviousImage&&!quoted.length?conversation?.recent(24,'companion')
-    .filter(row=>row.direction==='in'&&row.seq>(options.conversation?.after??0)&&!currentInputs.some(c=>c.id===row.id)
+    .filter(row=>(!early||visible(row))&&row.direction==='in'&&row.seq>(options.conversation?.after??0)&&!currentInputs.some(c=>c.id===row.id)
       && (!options.conversation?.person||(row.payload as any)?.chatContext?.actorId===options.conversation.person.actorId)
       && inputMedia(row)&&existsSync(inputMedia(row)))??[]:[];
   const carriedImages=wantsPreviousImage?[...new Set(quoted.length?quoted:previous.slice(-(/这些|几张|这几/u.test(options.prompt)?3:1)).map(inputMedia))] as string[]:[];
@@ -956,12 +1164,13 @@ export async function runWithMemory(
   const currentPictures=currentInputs.filter(row=>!!inputMedia(row));
   if(companion&&options.images?.length===currentPictures.length&&recognized.length)currentPictures.forEach((row,i)=>
     conversation!.annotateReceivedMedia(row.id,recognized.filter(r=>r.inputImage===i+1).map(r=>({...r,inputImage:1}))));
-  const turnContext=[options.referencedContext,roomDelta?roomContextText(roomDelta):options.turnContext,
+  const turnContext=[options.referencedContext,roomDelta?roomContextText(roomDelta,!!mode):options.turnContext,
     recognizedMediaContext(recognized)].filter(Boolean).join('\n\n');
   const forgotten = memory.load().forgotten ?? [];
   const previousTurn=session.threadFeedback?.threadId===session.threadId?session.threadFeedback:undefined;
   const turnFacts: CharacterTurnFacts | undefined = companion ? {
     previousTurn,
+    ...(mode?{timeMode:mode}:{}),
     ...(options.requestTurn?.scope.evidence?{dialogue:dialogueEvidence(options,recent,pendingImages,previousTurn)}:{}),
     now: clock!.now, timezone: 'Asia/Shanghai',
     state: { interaction: turn.data?.interaction, continuity: clock, life: world,
@@ -984,20 +1193,28 @@ export async function runWithMemory(
   const memorySelection = turnFacts ? selectMemoryWindow({ notes: turnFacts.notes, facts: turnFacts.facts,
     events: turnFacts.events, recalled: turnFacts.recalled }, session.memoryWindow, contextThread,
     session.contextEpoch ?? 0, session.memoryTurns ?? 0, explicitRecall) : undefined;
+  // Render only after selection and lease hashing. Do not persist a display copy.
   const actorFacts = turnFacts ? { ...turnFacts, ...memorySelection!.selected, room: roomDelta } : undefined;
+  if(display && actorFacts && turnFacts){
+    actorFacts.recalled=chatView(actorFacts.recalled,display);
+    turnFacts.recalled=chatView(turnFacts.recalled,display);
+  }
   const prompt = turnFacts
     ? [bootstrap, characterContextPrompt(actorFacts!, session.characterContext, contextThread, session.contextEpoch ?? 0),
-      supplement?.text, roomDelta ? roomContextText(roomDelta) : options.turnContext,
-      crossPublic?crossPublicContextText(crossPublic):undefined,
+      supplement?.text, roomDelta ? roomContextText(roomDelta,!!mode) : options.turnContext,
+      crossPublic?crossPublicContextText(crossPublic,!!mode):undefined,
       recognizedMediaContext(recognized), liveInput].filter(Boolean).join('\n\n')
     : `${bootstrap ? bootstrap + '\n\n' : ''}${turn.text}\n\n${retrieved}${supplement?.text ? supplement.text + '\n\n' : ''}${turnContext ? turnContext + '\n\n' : ''}${liveInput}`;
   logger.info('Persona context assembled', { version: options.personaContext?.version ?? 'untracked',
     fingerprint: options.personaContext?.fingerprint, files: options.personaContext?.files,
     personaBytes: options.personaContext?.bytes, bootstrapBytes: Buffer.byteLength(bootstrap), ...turn.metadata });
-  const developerInstructions = [options.developerInstructions, companion ? undefined : memory.instructions(options.profile === 'work')].filter(Boolean).join('\n\n');
+  const developerInstructions = [options.developerInstructions, mode&&c?.roomId?roomRole:undefined, companion ? undefined : memory.instructions(options.profile === 'work')].filter(Boolean).join('\n\n');
   const instructionsHash = createHash('sha256').update(developerInstructions).digest('hex');
   const resuming = !!session.threadId;
   const refreshInstructions = !!session.threadId && session.developerInstructionsHash !== instructionsHash;
+  if(early&&memory.exclusions(false,undefined,options.conversation?.peerId).fence!==early.fence)throw Error('Memory exclusions changed before generation');
+  if(initial && memory.consistency(options.conversation?.peerId)?.version!==initial.version)
+    throw Error('Memory changed while assembling context');
   if(guard && memory.view?.snapshot().version!==guard.version)throw Error('Memory changed before generation');
   const dialogueInput=options.fullConversationInput && actorFacts && !images.length
     ? {original:prompt,facts:actorFacts,history:supplement?.rows,bootstrap,turn:options.turnContext,

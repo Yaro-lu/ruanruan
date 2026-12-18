@@ -90,5 +90,6 @@ export async function runDialogueDraft(o:CodexRunOptions,adapter:DialogueAdapter
   }
   return {replyText,commands:[],fileChanges:[],generationProvider:'api',statelessDraft:true,llmProvider:adapter.provider,providerModel:actual??adapter.model,
     timing:{elapsedMs},...usage,usageDetails:{source:adapter.provider,scope:'dialogue',raw:[usage],observedCalls:http?1:undefined},
+    ...(status==='invalid_response'?{draftFormatError:true}:{}),
     ...(status==='completed'?{}:{error:'对话生成失败（'+status+(http?' '+http:'')+'），未发送。'})};
 }

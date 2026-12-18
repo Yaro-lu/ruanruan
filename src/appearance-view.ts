@@ -1,3 +1,4 @@
+import {withdrawnPhotos} from './memory-read-corrections.js';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {DATA_DIR} from './constants.js';
@@ -98,7 +99,8 @@ export function photoPlan(input:AppearanceInput,scene:string,expected?:PhotoProo
   const root=input.mediaRoot??MEDIA_ROOT;
   const claims=[view.hairColor,view.hairStyle].filter((x):x is AppearanceClaim=>!!x);
   if(!claims.length)throw Error('No confirmed role appearance');
-  const candidates=loadCatalog(root,true).filter(eligiblePortrait).map(asset=>{
+  const withdrawn=withdrawnPhotos(input.directory??DATA_DIR);
+  const candidates=loadCatalog(root,true).filter(asset=>eligiblePortrait(asset)&&!withdrawn.has(asset.asset_id)).map(asset=>{
     const hair=asset.hair??'';
     const generated=asset.generated?.appearance;
     const score=generated?Number(!!view.hairColor&&view.hairColor.value===generated.hairColor?.value)+
@@ -123,7 +125,7 @@ export function previewMomentsPhoto(input:AppearanceInput,scene:string,existing?
   const plan=photoPlan(input,scene);
   if(!plan)throw Error('Appearance preview disabled');
   const root=input.mediaRoot??MEDIA_ROOT;
-  if(existing && (!eligiblePortrait(existing)||!verifiedAsset(existing,root)))throw Error('Unavailable material');
+  if(existing && (withdrawnPhotos(input.directory??DATA_DIR).has(existing.asset_id)||!eligiblePortrait(existing)||!verifiedAsset(existing,root)))throw Error('Unavailable material');
   return {published:false,phase:existing?(existing.generated?'generated':'historical'):'proposed',
     materialId:existing?.asset_id,reference:plan.proof.assetId,match:plan.appearance.referenceMatch,
     color:plan.appearance.hairColor?.value,style:plan.appearance.hairStyle?.value,version:plan.proof.version};

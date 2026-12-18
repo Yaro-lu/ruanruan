@@ -30,9 +30,9 @@ export function createContinuityStore(directory: string) {
   function attempted(at = Date.now()) {
     use(db => db.prepare("INSERT OR REPLACE INTO meta VALUES('attempted',?)").run(at));
   }
-  function snapshot(now = Date.now()) {
+  function snapshot(now = Date.now(),allowed?:(s:{messageId:string;quote:string;at:string})=>boolean) {
     const entries = use(db => db.prepare('SELECT value FROM state').all()
-      .map(row => JSON.parse(String(row.value)) as StoredEntry));
+      .map(row => JSON.parse(String(row.value)) as StoredEntry)).filter(e=>!allowed||allowed({messageId:e.messageId,quote:e.evidence,at:new Date(e.at).toISOString()}));
     return { active: entries.filter(row => row.until > now),
       previousActivity: entries.find(row => row.key === 'activity' && row.until <= now && row.at > now - 24 * HOUR) };
   }
@@ -69,9 +69,9 @@ export function createContinuityStore(directory: string) {
   return { meta, attempted, snapshot, validate, commit, clear };
 }
 
-export function continuityContext(store: ReturnType<typeof createContinuityStore>, messages: ConversationMessage[], currentIds: string[] = [], now = Date.now()) {
+export function continuityContext(store: ReturnType<typeof createContinuityStore>, messages: ConversationMessage[], currentIds: string[] = [], now = Date.now(), allowed?:Parameters<typeof store.snapshot>[1]) {
   const lastInput = [...messages].reverse().find(row => row.direction === 'in' && row.profile === 'companion' && !currentIds.includes(row.id));
   return { now: new Date(now).toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }), timezone: 'Asia/Shanghai',
     minutesSincePreviousInput: lastInput ? Math.max(0, Math.floor((now - lastInput.at) / 60000)) : null,
-    ...store.snapshot(now), consolidatedThrough: store.meta().through ?? 0 };
+    ...store.snapshot(now,allowed), consolidatedThrough: store.meta().through ?? 0 };
 }

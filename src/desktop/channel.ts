@@ -1,3 +1,4 @@
+import {checkPendingMemory} from '../memory-delivery.js';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -47,6 +48,7 @@ export function createDesktopSender(config: DesktopConfig, options: {
   }
   async function deliver(peerId: string, token: string, kind: 'text' | 'image' | 'video', value: string,
     clientId = `wcc-${randomUUID()}`, beforeSend?: () => void, mentionOnly = false, preflight?:()=>void): Promise<SendAcknowledgement> {
+    checkPendingMemory();
     options.beforeSend?.();
     const guard = (readQueue: DesktopQueueStatusReader) => {
       options.beforeSend?.(readQueue);
@@ -69,7 +71,7 @@ export function createDesktopSender(config: DesktopConfig, options: {
       if (result.status === 'claimed') {
         // Recheck mode changes/cancellation immediately before the GUI operator
         // can act, rather than authorizing an image when it first enters a queue.
-        try { preflight?.(); options.beforeAuthorize?.(); store.authorizeDelivery(task.id, guard); }
+        try { checkPendingMemory(); preflight?.(); options.beforeAuthorize?.(); store.authorizeDelivery(task.id, guard); }
         catch (e) { store.cancelUnsent(task.id, 'Delivery cancelled before UI authorization'); throw e; }
         continue;
       }

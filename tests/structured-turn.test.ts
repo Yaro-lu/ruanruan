@@ -164,3 +164,32 @@ test('never rescue protocol fragments, media, multiple inputs, new threads or to
     assert((await generateStructured({...resumed,...mod},async()=>raw,()=>[prompt])).error);
   }
 });
+
+test('format recovery is an isolated, reviewed draft with no prior output or tool replay',async()=>{
+  const o={...options,threadId:'prior',reviewTarget:{model:'gpt-6-luna'}};
+  const raw={...result('{"bad_secret_fragment":'),toolCalls:0};
+  for(const first of [raw,{...raw,statelessDraft:true,error:'invalid',draftFormatError:true}]){
+    let calls=0;
+    const draft=await generateStructured(o,async()=>first,()=>[prompt],async c=>{
+      calls++;assert(c.ephemeral);assert(!c.threadId&&!c.conversation&&!c.nextInput);
+      assert.equal(c.profile,'consolidation');assert(!c.prompt.includes('bad_secret_fragment'));
+      assert.equal(c.outputSchema,turnSchema);return wire();
+    });
+    assert.equal(calls,1);assert.equal(draft.structuredFallback,'regenerated');
+    assert(!draft.error);assert.equal(draft.threadId,undefined);
+    assert(draft.replyText.includes('绿的'));
+  }
+  for(const mod of [{toolCalls:1},{memoryChanged:true},{acceptedInputIds:['2']},{error:'network'},{superseded:true}]){
+    let called=false;
+    await generateStructured(o,async()=>({...raw,...mod}),()=>[prompt],async()=>{called=true;return wire()});
+    assert(!called);
+  }
+  for(const unsafe of [raw,wire({state:[{}]}),wire({answers:[{}]}),{...wire(),toolCalls:1}]){
+    let calls=0;
+    const rejected=await generateStructured(o,async()=>raw,()=>[prompt],async()=>{calls++;return unsafe});
+    assert.equal(calls,1);assert(rejected.error);assert(!rejected.replyText);
+  }
+  let replaced=false;
+  const stale=await generateStructured({...o,isSuperseded:()=>replaced},async()=>raw,()=>[prompt],async()=>{replaced=true;return wire()});
+  assert(stale.error);assert(!stale.replyText);
+});

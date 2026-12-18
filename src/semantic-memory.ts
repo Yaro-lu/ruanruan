@@ -79,8 +79,15 @@ function chunkDocument(chunk: IndexedChatMessage[]): MemoryDocument {
     sourceIds: chunk.map(row => row.id), provenance: 'actual_wechat_exchange', shared: true,
     importance: 0.25, lastReinforcedAt: [...chunk].reverse().find(row => row.direction === 'in')?.at ?? chunk.at(-1)!.at };
 }
-export function chatDocuments(messages: ConversationMessage[], forgotten: ForgottenFact[] = []): MemoryDocument[] {
-  return chatChunks(messages, forgotten).map(chunkDocument);
+export function chatDocuments(messages: ConversationMessage[], forgotten: ForgottenFact[] = [],
+  display?: import('./turn-clock.js').ChatLine[], speech?:(id:string)=>import('./memory-speech.js').SpeechUse|undefined): MemoryDocument[] {
+  const chunks=chatChunks(messages, forgotten);
+  if(display)for(const chunk of chunks)for(const row of chunk) {
+    const {at,direction,text,speakerId,speakerName,personId,conversationId,mentions,replyTo}=row;
+    const speechUse=speech?.(row.id);
+    display.push({...(speechUse?{speechUse}:{}),at,direction,text,speakerId,speakerName,personId,conversationId,mentions,replyTo});
+  }
+  return chunks.map(chunkDocument);
 }
 export interface ConversationIndexSource {
   after: number;

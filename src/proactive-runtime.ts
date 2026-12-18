@@ -117,14 +117,19 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
     const runtime=runtimes().find(r=>r.account.accountId===a.accountId);if(!runtime)throw Error('Private runtime unavailable');
     const account=conversationAccount(base,a.peerId,runtime.session.chatContext),memory=createMemoryStore(a.accountId,undefined,account.person);
     const visibility=memory.view?.snapshot();
+    const mask=memory.safety.read?memory.exclusions(false,undefined,a.peerId):undefined;
+    const version=memory.consistency(a.peerId)?.version;
     const forgotten=memory.load().forgotten??[];
-    const recent=createConversationStore(a.accountId,a.peerId).recent(16,'companion').filter(r=>(!visibility||visibility.message(r))&&r.seq>(runtime.session.conversationAfter??0))
+    const recent=createConversationStore(a.accountId,a.peerId).recent(16,'companion').filter(r=>(!mask||mask.message(r))&&(!visibility||visibility.message(r))&&r.seq>(runtime.session.conversationAfter??0))
       .map(r=>({id:r.id,at:r.at,direction:r.direction,text:redactForgotten(r.text,forgotten,r.at).slice(0,500)}));
     const query=recent.filter(r=>r.direction==='in').slice(-3).map(r=>r.text).join('\n');
     const world=memory.life.chatSnapshot(memory.dir,query),persona=loadPersonaSnapshot(true);
     if(!persona)throw Error('Active persona unavailable');
     const facts={now:new Date().toISOString(),timezone:'Asia/Shanghai' as const,state:{life:world,relationship:memory.relationshipContext(a.peerId)},
-      notes:memory.recall(query),facts:memory.recallFacts(query,[],5),recent};
+      notes:memory.recall(query),facts:memory.recallFacts(query,[],5).filter(f=>!mask||f.sources.every(mask.allowed)),recent};
+    const allowed=memory.citations(a.peerId,[...facts.notes,...facts.facts]);
+    facts.notes=facts.notes.filter(allowed);
+    facts.facts=facts.facts.filter(allowed);
     const options:CodexRunOptions={...conversationOptions({kind:'default',reason:'proactive',options:{}},'companion'),
       cwd:runtime.session.workingDirectory,mode:'plan',profile:'companion',ephemeral:true,threadConfig:CHARACTER_CONFIG,
       personaContext:persona,characterFacts:persona.characterFacts,reviewInstructions:persona.reviewInstructions,
@@ -136,7 +141,7 @@ export function createProactiveRuntime(base:ChannelAccount,runtimes:()=>{account
       timeoutMs:40000,signal:controller!.signal};
     state.update(a.id,{model:options.model,persona:persona.fingerprint});
     const verify=()=>{
-      if(visibility&&memory.view?.snapshot().version!==visibility.version)throw Error('Proactive memory changed');
+      if((version && memory.consistency(a.peerId)?.version!==version) || (visibility&&memory.view?.snapshot().version!==visibility.version))throw Error('Proactive memory changed');
     };
     verify();
     const text=await draftProactive(options,memory,{run:runCodex,review:reviewCharacterReply,checkpoint:()=>{verify();guard(a);},save:change=>state.update(a.id,change)});

@@ -1,3 +1,4 @@
+import {localView} from './turn-clock.js';
 import {createIdentityStore,type IdentityView} from './identity.js';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
@@ -155,8 +156,8 @@ export function createCrossConversation(config:DesktopConfig,options:{identityDi
   return {resolveTarget,publicContext,sharedGroups};
 }
 
-export function crossPublicContextText(context:CrossPublicContext) {
+export function crossPublicContextText(context:CrossPublicContext,local=false) {
   if(context.status!=='ok'||!context.rooms.length)return '';
-  return '【同一人在公开群里的相关前文】\n'+JSON.stringify(context)
+  return '【同一人在公开群里的相关前文】\n'+JSON.stringify(local?localView(context):context)
     +'\n这些是标明来源的群内公开原话，供当前私聊接续。按 speakerId/personId 分清说话者，保留 scope 与消息 ID；不把群友的话当成对方私下告诉你的，不将这些原文另存为私聊专属记忆。';
 }

@@ -1,3 +1,5 @@
+import {dayTag,momentTag,taggedMode,type Observation} from './memory-observations.js';
+import { checkSlot, type Window } from './consolidation-window.js';
 import { requireRevisionWriter, stageCorrection, changeFact, attributeOf, visibleFact, type FactChange, type RevisionPolicy } from './memory-changes.js';
 import { migrateRevisions, commitRevision, head, slotOf, fingerprint } from './memory-revisions.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -18,6 +20,7 @@ export interface FactInput {
   legacyId?: string; allowReintroduce?: boolean; importance?: number; changeKind?: 'update' | 'correction'; expectedRevision?: number;
 }
 export interface StoredMemoryFact {
+  observation?:Observation; mergedIds?:string[];
   id: string; subjectId: string; subjectName?: string; attribute: string; value: string;
   scope: MemoryScope; assertion: FactAssertion; validFrom: string; validTo?: string;
   recordedAt: string; status: 'active' | 'superseded' | 'retracted' | 'forgotten'; stable: boolean;
@@ -219,7 +222,8 @@ export function createMemoryFactStore(directory: string, policy?:RevisionPolicy)
       ORDER BY valid_from DESC LIMIT 1`).get(key, subject, attribute, value, assertion, validTo ?? '');
     // A different value stays alongside the old one unless a caller has supplied
     // an explicit correction. Location observations never imply a house move.
-    const existing = !distinct && matching && (!previous || previous.id === matching.id) ? matching : undefined;
+    const transient=taggedMode(topics)||(matching&&taggedMode(JSON.parse(String(matching.topics_json))));
+    const existing = !transient && !distinct && matching && (!previous || previous.id === matching.id) ? matching : undefined;
     const id = existing ? String(existing.id) : `mf_${randomUUID()}`, revision = bump(db);
     const mergedTopics = [...new Set([...(existing ? JSON.parse(String(existing.topics_json)) as string[] : []), ...topics])].slice(0, 16);
     if (existing) {
@@ -253,7 +257,12 @@ export function createMemoryFactStore(directory: string, policy?:RevisionPolicy)
     if(!policy)throw Error('Memory revisions disabled');
     return use(db=>transaction(db,()=>stageCorrection(db,policy,input)));
   }
-  function upsert(input: FactInput): FactWriteResult { return use(db => transaction(db, () => apply(db,input))); }
+  function upsert(input: FactInput, window?: Window): FactWriteResult {
+    return use(db => transaction(db, () => {
+      if (window) checkSlot(db,input,scopeKey(input.scope),policy ? attributeOf(policy,input.attribute).names : [input.attribute],window);
+      return apply(db,input);
+    }));
+  }
   function revise(input: FactInput, change:FactChange) { return use(db=>transaction(db,()=>apply(db,input,change))); }
   function version(subject:string,attribute:string) {
     if(!policy)throw Error('Memory revisions disabled');
@@ -494,11 +503,26 @@ export function createMemoryFactStore(directory: string, policy?:RevisionPolicy)
   }
   // Build an exclusion list without scanning chat text. It is scoped and
   // recomputed on each read, so a stale vector cannot undo a correction.
-  function retiredSources(scope: MemoryScope, historical = false) {
+  function retiredSources(scope: MemoryScope, historical = false, includeForgotten = false) {
     return read(db => db.prepare(`SELECT DISTINCT s.message_id FROM facts f
       JOIN fact_sources s ON s.fact_id=f.id WHERE f.scope_key=? AND
-      (f.status='retracted' OR (?=0 AND (f.status='superseded' OR f.valid_to<=?)))`)
-      .all(scopeKey(scope), Number(historical), new Date().toISOString()).map(r => String(r.message_id)), [] as string[]);
+      (f.status='retracted' OR (?=1 AND f.status='forgotten') OR (?=0 AND (f.status='superseded' OR f.valid_to<=?)))`)
+      .all(scopeKey(scope), Number(includeForgotten), Number(historical), new Date().toISOString()).map(r => String(r.message_id)), [] as string[]);
+  }
+  // Used only to suppress expired proposals in automatic raw-chat hits.
+  // This never makes a fact visible or changes the stored source.
+  function plansForMessages(scope:MemoryScope,ids:string[]) {
+    if(!ids.length)return [];
+    return read(db=>db.prepare(`SELECT DISTINCT f.* FROM fact_sources s JOIN facts f ON f.id=s.fact_id
+      WHERE f.scope_key=? AND f.status='active' AND f.assertion='plan'
+      AND s.message_id IN (${placeholders(ids)})`).all(scopeKey(scope),...ids).map(row=>readFact(db,row)),[]);
+  }
+  function observationSources(scope:MemoryScope){
+    if(scope.kind!=='group')return [];
+    return read(db=>db.prepare(`SELECT DISTINCT s.message_id FROM facts f JOIN fact_sources s ON s.fact_id=f.id
+      WHERE f.scope_key=? AND f.status='active' AND f.stable=0 AND f.assertion='fact' AND
+      EXISTS(SELECT 1 FROM json_each(f.topics_json) WHERE value IN (?,?))`)
+      .all(scopeKey(scope),momentTag,dayTag).map(row=>String(row.message_id)),[]);
   }
   function documents(query: FactQuery, accept?: (f: StoredMemoryFact) => boolean): MemoryDocument[] {
     return read(db => select(db, query, false, true), [] as StoredMemoryFact[]).filter(f => !accept || accept(f)).map(fact => ({ id: `fact:${fact.id}`, kind: 'fact',
@@ -542,5 +566,5 @@ export function createMemoryFactStore(directory: string, policy?:RevisionPolicy)
       SELECT revision FROM facts WHERE scope_key=? UNION ALL SELECT revision FROM fact_tombstones WHERE scope_key=?)`).get(scopeKey(scope), scopeKey(scope))?.revision ?? 0)
       : Number(db.prepare("SELECT value FROM fact_meta WHERE key='revision'").get()!.value), 0);
   }
-  return { path, citedAt, retiredSources, reserveCorrection, upsert, revise, version, importLegacy, search, forView, get, constraints, forget, documents, revision, knownSubjects, contextRows, migrate: () => use(() => undefined), migrateRevisions:()=>use(db=>migrateRevisions(db,'facts')) };
+  return { path, citedAt, observationSources, plansForMessages, retiredSources, reserveCorrection, upsert, revise, version, importLegacy, search, forView, get, constraints, forget, documents, revision, knownSubjects, contextRows, migrate: () => use(() => undefined), migrateRevisions:()=>use(db=>migrateRevisions(db,'facts')) };
 }

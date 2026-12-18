@@ -24,16 +24,31 @@ export function dayEnd(quote: string, at: string): number | undefined {
   if (days.length !== 1) return;
   return nextDay(Date.parse(at), days[0][0].startsWith('今') ? 0 : days[0][0].startsWith('明') ? 1 : 2);
 }
+// Seven elapsed days is a recall budget, never a new occurrence date.
+// Keep durable goals, recurring intentions and explicit schedules separate.
+export function planEnd(quote:string,at:string,stable=false,from?:string,label='') {
+  const start=Date.parse(at);
+  if(stable || !Number.isFinite(start) || /长期|一直|坚持|梦想|理想|将来|以后|有朝一日|总有一天|迟早|终身|攒钱|希望有一天|每|定期|反复|经常|习惯|持续/u.test(quote+' '+label))return;
+  const end=dayEnd(quote,at);
+  if(end!==undefined)return end;
+  if(/下(?:个)?(?:周|星期)/u.test(quote)&&!/下下|之后|开始|持续|到|起|之前|[年月号]/u.test(quote)){
+    const weekday=(new Date(start+offset).getUTCDay()+6)%7;
+    return nextDay(start,13-weekday);
+  }
+  if(from&&Date.parse(from)>start+7*day)return;
+  if(/周|星期|礼拜|年|月|季度|假期|节后|节前|月底|明[早天晚]|后天|下个版本|[一二三四五六七八九十百\d]+\s*(?:号|日|天后)|\d+[-/]\d+|未来|目标|愿望/u.test(quote+' '+label))return;
+  return start+7*day;
+}
 export function expiredEvent(event: MemoryEvent, now = Date.now()) {
   if (event.state !== 'planned') return false;
   const last = event.sources.at(-1);
   const end = event.scheduledAt ? nextDay(Date.parse(event.scheduledAt))
-    : last && dayEnd(last.quote, last.at);
+    : last && planEnd(last.quote,last.at,false,undefined,event.title);
   return end !== undefined && end <= now;
 }
 export function currentFact(f: StoredMemoryFact, now = Date.now()) {
   if (f.assertion === 'plan') {
-    const end = f.validTo ? Date.parse(f.validTo) : dayEnd(f.source.quote, f.source.at);
+    const end = f.validTo ? Date.parse(f.validTo) : planEnd(f.source.quote,f.source.at,f.stable,f.validFrom,f.attribute);
     if (end !== undefined && end <= now && Date.parse(f.validFrom) <= now) return false;
   }
   // Unconfirmed group reports are available as such through source history,
@@ -93,7 +108,7 @@ export function redundantPlan(f: StoredMemoryFact, events: MemoryEvent[]) {
 }
 
 export interface Presented { ids: Set<string>; sources: Set<string> }
-export function presented(facts: StoredMemoryFact[], events: MemoryEvent[], notes: NoteRef[]): Presented {
+export function presented(facts: StoredMemoryFact[], events: Pick<MemoryEvent,'id'|'sources'>[], notes: NoteRef[]): Presented {
   return { ids: new Set([...facts.map(x => 'fact:' + x.id), ...events.map(x => 'event:' + x.id), ...notes.map(x => 'note:' + x.id)]),
     sources: new Set([...facts, ...events].flatMap(x => x.sources.map(s => s.messageId)).concat(notes.flatMap(x => x.source ? [x.source.messageId] : []))) };
 }

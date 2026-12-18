@@ -39,5 +39,31 @@ class DialogueUsageTest(unittest.TestCase):
             self.assertEqual(report(command='evolving-usage.py')['summary']['attempts'], 1)
 
 
+    def test_memory_usage_is_separate_and_missing_counters_stay_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for n, state in enumerate(["completed", "stopped", "completed", "completed"]):
+                folder = Path(tmp) / "jobs" / str(n)
+                folder.mkdir(parents=True)
+                job = dict(kind="codex" if n == 3 else "consolidate",
+                           consolidation=dict(trigger="size", messages=["sensitive"], roomId="sensitive"),
+                           options=dict(model="test"))
+                result = dict(inputTokens=100, outputTokens=8, replyText='{"upsert":[],"state":[]}')
+                if not n:
+                    result["cachedInputTokens"] = 25
+                (folder/"job.json").write_text(json.dumps(job))
+                (folder/"status.json").write_text(json.dumps(dict(updatedAt=1770000000000, state=state,
+                    result=result if state == "completed" else {})))
+            app = Path(__file__).resolve().parents[1] / "scripts" / "dialogue-usage.py"
+            output = subprocess.check_output([sys.executable,str(app),"--memory","--scope","group","--all"],
+                env=dict(os.environ,WCB_DATA_DIR=tmp), text=True)
+            self.assertNotIn("sensitive", output)
+            item = json.loads(output)["byTrigger"]["size"]
+            self.assertEqual(item["total"],216)
+            self.assertEqual(item["cacheReports"],1)
+            self.assertEqual(item["hitPercent"],25)
+            self.assertEqual(item["missingUsage"],1)
+            self.assertEqual(item["responses"],{"empty":2,"unknown":1})
+
+
 if __name__ == '__main__':
     unittest.main()

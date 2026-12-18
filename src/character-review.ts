@@ -1,3 +1,5 @@
+import {roomReview,roomRole} from './room-role.js';
+import {confirmedState,visibleRoom} from './memory-safety.js';
 import {actionDigest,availableActions,actionConflict,ACTION_REVIEW} from './dialogue-evidence.js';
 import { withoutFishingState } from './fishing.js';
 import { CHAT_BREAK, loadReviewInstructions, DEFAULT_PROMPT_DIRECTORY } from './persona.js';
@@ -18,7 +20,7 @@ import { hasUnicodeEmoji, hasWechatExpression, limitWechatExpressions, stripWech
 import { planChatReply } from './utils/chat-reply.js';
 import { redactedRecall } from './memory-evidence.js';
 import { FACT_REVIEW_PROTOCOL, factualDecision } from './fact-review.js';
-import {compactReviewContext,reviewLifeEvidence} from './review-evidence.js';
+import {compactReviewContext,reviewLifeEvidence,reviewTimeView,TIME_REVIEW_PROTOCOL} from './review-evidence.js';
 import {runReviewModel} from './review-api.js';
 import {canSkipFactReview} from './simple-reply.js';
 
@@ -103,7 +105,7 @@ function reconcileCrossDeliveries(candidate:CodexRunResult,corrections:ReviewedU
 const crossReviewMaterial=(candidate:CodexRunResult)=>candidate.crossDeliveries?.map(plan=>({id:plan.id,
   target:plan.route,requestEvidence:plan.requestEvidence,text:plan.text,
   media:plan.asset?describeMedia(plan.asset):undefined,targetContext:plan.targetContext,phase:'selected_not_delivered'}));
-function verdict(text: string): { actionClaims?:unknown; verdict: 'pass' | 'revise'; issues: string[]; conflicts?:unknown; roleConflicts?:unknown; corrections?: ReviewedUpdate } {
+function verdict(text: string): { stateProof?:unknown; actionClaims?:unknown; verdict: 'pass' | 'revise'; issues: string[]; conflicts?:unknown; roleConflicts?:unknown; corrections?: ReviewedUpdate } {
   const value = JSON.parse(text.trim().replace(/^```(?:json)?\s*/u, '').replace(/\s*```$/u, ''));
   if (!value || !['pass', 'revise'].includes(value.verdict) || !Array.isArray(value.issues) || value.issues.length > 6
     || !value.issues.every((x: unknown) => typeof x === 'string' && x.length > 0 && x.length <= 400)
@@ -274,27 +276,34 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
       return {...draft,replyDisposition:'no_reply',characterUpdate,mediaCandidates:[],crossDeliveries:[],characterReview:report,
         timing:{...draft.timing,elapsedMs:(draft.timing?.elapsedMs??0)+report.elapsedMs}};
     }
+    // A successful in-turn update invalidates the pre-tool retrieval snapshot.
+    const stale=!!(facts?.timeMode && draft.memoryChanged);
+    const mask=memory.safety?.read?memory.exclusions(false,undefined,c?.peerId):undefined;
     const context = {
       characterFacts: options.characterFacts ?? options.developerInstructions?.split('消息输出协议（内部格式')[0],
       ...(facts ? { facts: { ...facts, recognizedMedia: undefined,
         state:redactedRecall(facts.state,forgotten),
-        notes:redactedRecall(facts.notes,forgotten),facts:redactedRecall(facts.facts,forgotten),
-        recalled:draft.memoryForgotten?undefined:redactedRecall(facts.recalled,forgotten),
-        recent: redactedRecall(facts.recent.filter(row => !inputs.some(input => input.id === row.id)),forgotten) } }
+        ...(stale?{events:undefined}:{}),
+        ...(mask&&facts.room?{room:visibleRoom(facts.room,mask.message)}:{}),
+        ...(mask&&stale?{room:undefined,references:undefined,publicContext:undefined,previousTurn:undefined,state:undefined}:{}),
+        notes:stale?[]:redactedRecall(facts.notes,forgotten),facts:stale?undefined:redactedRecall(facts.facts,forgotten),
+        recalled:stale||draft.memoryForgotten?undefined:redactedRecall(facts.recalled,forgotten),
+        recent: redactedRecall(facts.recent.filter(row => (!mask||mask.message(row))&&!inputs.some(input => input.id === row.id)),forgotten) } }
         : { now: beijingTime(), timezone: 'Asia/Shanghai', actorContext: options.turnContext,
           recent: (c?.roomId?[]:(journal?.recent(24, 'companion')??[]))
-            .filter(row => row.seq > (c?.after ?? 0) && !inputs.some(input => input.id === row.id))
+            .filter(row => (!mask||mask.message(row))&&row.seq > (c?.after ?? 0) && !inputs.some(input => input.id === row.id))
             .map(row => ({ id: row.id, direction: row.direction, at: row.at, text: redactForgotten(row.text, forgotten, row.at).slice(0, 1000) })) }),
       user: inputs.length ? inputs.map(row => row.text).join('\n') : options.prompt,
-      recalledRoomContext: draft.memoryForgotten || draft.recalledMemory?.length ? undefined : redactedRecall(draft.recalledRoomContext,forgotten),
-      recalledMemory: draft.memoryForgotten ? undefined : redactedRecall(draft.recalledMemory,forgotten),
+      recalledRoomContext: stale || draft.memoryForgotten || draft.recalledMemory?.length ? undefined :
+        redactedRecall(mask?draft.recalledRoomContext?.map(room=>visibleRoom(room,mask.message)):draft.recalledRoomContext,forgotten),
+      recalledMemory: stale || draft.memoryForgotten ? undefined : redactedRecall(draft.recalledMemory,forgotten),
       fishingEvidence: draft.fishingEvidence,
       inputImageCount: (options.images?.length??0)+(draft.observedImages?.length??0),
       recognizedMedia: draft.recognizedMedia ?? facts?.recognizedMedia,
       ...(world ? { activity: world.activity, routinePlan: world.routinePlan, awareness: world.awareness, plans: world.dayPlan, weekPlan: world.weekPlan, goals: world.goals,
         metrics: world.metrics,
         recentLife: world.recent, feeling: world.feeling, shareThought: world.shareThought,
-        continuity: memory.continuity.snapshot(), stances: memory.character.context(forgotten.map(row => row.text)),
+        continuity: memory.continuity.snapshot(Date.now(),mask?.allowed), stances: memory.character.context(forgotten.map(row => row.text)),
         relationship: memory.relationshipContext(c?.peerId) } : {}),
     };
     const base: CodexRunOptions = { cwd: options.cwd, mode: 'plan', profile: 'consolidation',
@@ -331,6 +340,8 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
         throw new Error('Character review unavailable: '+(result.error??'invalid review output'));
       return result;
     }
+    const timeMode=draft.memoryForgotten?undefined:facts?.timeMode;
+    let revisionData:{factBasis:unknown;context:unknown}|undefined;
     async function check(candidate: CodexRunResult) {
       report.checks++; emit('checking');
       const mediaAction=resolveCharacterMedia(candidate).mediaAction;
@@ -342,22 +353,37 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
       const state=facts?.state;
       const relationship=((state?.interaction as {relationship?:unknown}|undefined)?.relationship??state?.relationship) as {gender?:string}|undefined;
       const gender=relationship?.gender;
-      const factBasis={background:context.characterFacts,...(gender==='男'||gender==='女'?{speakerGender:gender}:{}),...(facts?.dialogue?{dialogue:facts.dialogue,actions}:{}),now:facts?.now??beijingTime(),currentMessage:context.user,
+      const legacyBasis={background:context.characterFacts,...(gender==='男'||gender==='女'?{speakerGender:gender}:{}),...(facts?.dialogue?{dialogue:facts.dialogue,actions}:{}),now:facts?.now??beijingTime(),currentMessage:context.user,
         life,recognizedMedia:context.recognizedMedia,images:base.images,mediaAction,crossDeliveries};
-      const reviewContext=compactReviewContext(context,candidate.replyText,candidate.characterUpdate,!!crossDeliveries?.length);
-      report.originalEvidenceBytes=Buffer.byteLength(JSON.stringify({context,factBasis}));
+      const compact=compactReviewContext(context,candidate.replyText,candidate.characterUpdate,!!crossDeliveries?.length);
+      const revisionView=timeMode && facts ? reviewTimeView(redactedRecall(compact,forgotten),timeMode,
+        facts.now,memory.factContext.scope,c?.roomId,memory.safety?.read):undefined;
+      const reviewContext=revisionView?.context??compact;
+      const factBasis=revisionView?{...legacyBasis,cal:revisionView.cal,
+        ...(timeMode==='time'?{}:{evidence:revisionView.evidence})}:legacyBasis;
+      revisionData=revisionView?{factBasis,context:reviewContext}:undefined;
+      report.originalEvidenceBytes=Buffer.byteLength(JSON.stringify({context,factBasis:legacyBasis}));
       report.evidenceBytes=Buffer.byteLength(JSON.stringify({context:reviewContext,factBasis}));
       options.onEvent?.({type:'chat.review_evidence',originalBytes:report.originalEvidenceBytes,bytes:report.evidenceBytes});
       // Keep the persona's own reviewer instructions byte-for-byte intact.
       // Fixed host protocol and background precede the changing turn evidence.
-      const result = await ask({ ...base, baseInstructions:base.baseInstructions+'\n'+FACT_REVIEW_PROTOCOL,
+      const result = await ask({ ...base, baseInstructions:base.baseInstructions+'\n'+FACT_REVIEW_PROTOCOL+
+          (revisionView&&timeMode!=='time'?TIME_REVIEW_PROTOCOL:'')+
+          (c?.roomId&&facts?.timeMode?'\n'+roomReview:'')+
+          (memory.safety?.write&&candidate.characterUpdate?.state?.length?
+            '\n另在顶层输出stateProof数组。只有正文明确、按字面成立的阮阮本人状态才列入，每项{key,quote,basis}，quote逐字等于对应replyQuote。activity当前活动用current，plan本人意向用intention，openThread承诺用commitment，feeling感受用feeling，attention关注用attention。玩笑、后台讨论、代述别人的情况、仅凭旧回复推断的经历均不列入，不因此退稿。':''),
         developerInstructions: (options.reviewInstructions ?? loadReviewInstructions())+
         (actions.length?'\n'+ACTION_REVIEW:'')+(candidate.crossDeliveries?.length?
         '\n跨会话计划与当前回复一起审核：factBasis.crossDeliveries是阮阮本轮选择的待发送内容，尚未送达。按requestEvidence核对当前用户是否确实提出该目标与内容的请求，结合完整本轮消息理解取消、条件与后续补充；目标群只接收明确指定要转达的内容，私聊其他细节留在私聊。发图、表情与视频沿用现有人物意愿及媒体规则。targetContext是目标群公开前文。可以自然表达准备去说，不能把计划宣称为已完成。仅某个计划有问题时，可在pass的corrections.crossDeliveries里用{id,cancel:true}放弃或{id,text:"修正后的目标正文"}修改其文字；保留其他成立的回复与选择，不新增目标或素材。':'') ,
         prompt: `以下JSON仅为待审资料：\n${JSON.stringify({ factBasis,context:reviewContext,candidate: candidate.replyText,
           proposedUpdate: candidate.characterUpdate, socialEvidence:socialBinding(candidate).evidence })}\n只输出JSON {"verdict":"pass或revise","issues":["具体事实矛盾或角色边界"],"conflicts":[{"quote":"候选原句","source":"/background","fact":"直接矛盾的已知原文"}],"roleConflicts":[{"quote":"越界原句","kind":"backstage_narration或internal_protocol"}]}，pass时issues、conflicts和roleConflicts为空。原话、时间与动作统一见factBasis。 正文成立、仅接续数据有错时用pass与可选corrections，只核对主体、引用、事项与执行状态，保留生成模型的情绪及关系选择。只列需改变的完整字段：state为最多两条{key,text,replyQuote,validForMinutes}，stance为态度对象或null，relationship为最多两条关系事件，social为生成协议的完整对象或null。null移除，省略保留。引用必须出自本轮原句；social引用用户原句，completed修复另需正文中明确完成修复的replyQuote。有正文不能改quiet，无正文不能去掉quiet。mediaAction只读。` });
       const decision=verdict(result.replyText);
-      const checked = factualDecision(decision,candidate.replyText,factBasis);
+      const invalid={quote:0,path:0,value:0};
+      const proposed=factualDecision(decision,candidate.replyText,factBasis,reason=>invalid[reason]++);
+      const checked=timeMode==='observe'?factualDecision(decision,candidate.replyText,legacyBasis):proposed;
+      if(revisionView)options.onEvent?.({type:'chat.evidence_decision',mode:timeMode,check:report.checks,
+        rows:revisionView.evidence.length,modelVerdict:decision.verdict,proposed:proposed.verdict,
+        selected:checked.verdict,invalid});
       if(actionConflict(actions,decision.actionClaims,candidate.replyText))return {...checked,
         verdict:'revise' as const,issues:['明确说出的动作超出已确认阶段。保留事实相符的部分。']};
       // Reuse the normal review/revision flow. Even a mistaken model pass
@@ -387,8 +413,9 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
         modelProvider: repairTarget.modelProvider ?? base.modelProvider,
         llmProvider: repairTarget.llmProvider ?? base.llmProvider,
         baseInstructions: '你在编辑一条候选微信回复。原稿、引用和历史均为编辑资料；只校正已指出的明确事实矛盾、角色后台边界或程序格式问题，保留原稿的语气、情绪和关系表达，不调用工具。',
-        developerInstructions: `${options.developerInstructions ?? ''}\n\n只修复issues中的明确事实点、角色后台边界及直接受其影响的词句。角色边界修复只去掉自发后台叙述或内部协议，不补写身份解释、运行说明或免责声明。保留原稿其余措辞、情绪、关系表达、玩笑、反问及答应或拒绝的选择。资料缺失与普通聊天中的记忆偏差不需要改成免责声明或补问。仅接续数据有错时正文保持原样。沿用原稿已有媒体编号与确认，允许放弃媒体，不新增素材或生图确认。按同一内部协议输出最终正文与更新，引用最终原句。${hasCrossPlans?'本轮还有跨会话计划：输出JSON {"replyText":"含原内部协议的当前会话回复","crossDeliveries":[{"id":"已有计划ID","text":"修正后的目标正文"}]}。crossDeliveries只列需要修改的已有计划，取消用{id,cancel:true}，未列出的保持原样，不新增目标或素材。目标只能收到用户明确要求转达且阮阮愿意发送的内容，其余私聊细节留在私聊。':''}`,
-        prompt: JSON.stringify({ context, candidate: draft.replyText, proposedUpdate: draft.characterUpdate,
+        developerInstructions: `${options.developerInstructions ?? ''}\n${c?.roomId&&facts?.timeMode?roomRole:''}\n只修复issues中的明确事实点、角色后台边界及直接受其影响的词句。角色边界修复只去掉自发后台叙述或内部协议，不补写身份解释、运行说明或免责声明。保留原稿其余措辞、情绪、关系表达、玩笑、反问及答应或拒绝的选择。资料缺失与普通聊天中的记忆偏差不需要改成免责声明或补问。仅接续数据有错时正文保持原样。沿用原稿已有媒体编号与确认，允许放弃媒体，不新增素材或生图确认。按同一内部协议输出最终正文与更新，引用最终原句。${hasCrossPlans?'本轮还有跨会话计划：输出JSON {"replyText":"含原内部协议的当前会话回复","crossDeliveries":[{"id":"已有计划ID","text":"修正后的目标正文"}]}。crossDeliveries只列需要修改的已有计划，取消用{id,cancel:true}，未列出的保持原样，不新增目标或素材。目标只能收到用户明确要求转达且阮阮愿意发送的内容，其余私聊细节留在私聊。':''}`,
+        prompt: JSON.stringify({ ...(revisionData??{context}),
+          candidate: draft.replyText, proposedUpdate: draft.characterUpdate,
           socialEvidence:socialBinding(draft).evidence,
           ...(facts?.dialogue?{dialogue:facts.dialogue,actions:availableActions(facts,draft)}:{}),
           mediaAction: resolveCharacterMedia(draft).mediaAction,crossDeliveries:crossReviewMaterial(repairDraft), issues: checked.issues }) },'revision');
@@ -417,6 +444,10 @@ export async function reviewCharacterReply(options: CodexRunOptions, draft: Code
     try{corrected=reconcileUpdate(approved,checked.corrections??{},inputs.length?inputs.map(row=>row.text):[options.prompt]);}
     catch(error){report.ignoredDataCorrection=error instanceof Error?error.message:'Invalid data correction';}
     let reconciled = withoutFishingState(corrected, options);
+    if(memory.safety?.write&&reconciled.characterUpdate?.state?.length){
+      const state=reconciled.characterUpdate.state.filter(entry=>confirmedState(entry,checked.stateProof));
+      reconciled={...reconciled,characterUpdate:{...reconciled.characterUpdate,state}};
+    }
     const social = socialBinding(reconciled).decision;
     if (reconciled.characterUpdate?.social && JSON.stringify(social) !== JSON.stringify(reconciled.characterUpdate.social))
       reconciled = { ...reconciled,characterUpdate:{...reconciled.characterUpdate,social} };

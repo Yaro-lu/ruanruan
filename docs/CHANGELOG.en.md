@@ -2,6 +2,13 @@
 
 [简体中文](../CHANGELOG.md) | **English**
 
+## V1.3.1 — 2026-12-18
+
+- Retry malformed single-message drafts once in an isolated, tool-free session. Check the new draft before delivery.
+- Reconcile direct messages with request coverage and WeChat receipts. Report background memory processing usage separately.
+- Track source dates, attribution and revisions across retrieval, review and delivery. Read older journals without creating revision tables.
+- [Full release notes in Chinese](UPDATES.md#v131--2026-12-18)
+
 ## V1.3.0 — 2026-12-17
 
 - Route text drafts separately from images, tool requests and merged messages. Validate structured replies and report token usage.
